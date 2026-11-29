@@ -43,7 +43,7 @@ HEADER_SEARCH_PATHS = $(WEBRTC_INC) $(WEBRTC_INC)/sdk/objc $(WEBRTC_INC)/sdk/obj
                       $(WEBRTC_INC)/third_party/boringssl/src/include
                       $(WEBRTC_INC)/third_party/libyuv/include
 OTHER_LDFLAGS       = -lwebrtc -ObjC
-CLANG_CXX_LANGUAGE_STANDARD = c++23   (the library's standard: manifest.json consumer.cxxStandard)
+CLANG_CXX_LANGUAGE_STANDARD = c++20   (the library's standard: manifest.json consumer.cxxStandard)
 CLANG_CXX_LIBRARY   = libc++
 GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG
 ```
@@ -53,7 +53,8 @@ GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG
   is a release build, and some classes change layout with `RTC_DCHECK_IS_ON`.
 - Include the C++ headers only from Objective-C++ (`.mm`) or C++ files. Swift reaches the
   library through your own Objective-C wrappers or the public `RTC*.h` headers.
-- `-ObjC` is required: it loads the SDK's Objective-C categories, which export no symbols.
+- `-ObjC` is required at link time: it loads the SDK's Objective-C categories, which export no symbols. Given to
+  the clang driver in one compile-and-link command, write it `-Wl,-ObjC`: there `-ObjC` means "compile as Objective-C".
 - Add the flags in `frameworks.txt` to `OTHER_LDFLAGS` (system frameworks such as
   AVFoundation, AudioToolbox, VideoToolbox, Metal and Network, and system libraries).
   libc++ comes with `CLANG_CXX_LIBRARY`.

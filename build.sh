@@ -544,7 +544,7 @@ EOF_SMOKE
     -I "$inc" -I "$inc/sdk/objc" -I "$inc/sdk/objc/base" \
     -I "$inc/third_party/abseil-cpp" -I "$inc/third_party/boringssl/src/include" \
     -I "$inc/third_party/libyuv/include" \
-    "$tmp/smoke.mm" -L "$stage/lib" -lwebrtc -ObjC "${links[@]}" -o "$tmp/smoke"
+    "$tmp/smoke.mm" -L "$stage/lib" -lwebrtc -Wl,-ObjC "${links[@]}" -o "$tmp/smoke"
   if xcrun nm -j "$tmp/smoke" | grep -q '__Cr'; then
     die "the smoke binary has Chromium libc++ (__Cr) symbols"
   fi
