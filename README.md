@@ -17,7 +17,7 @@ Each release has `webrtc-ios-device-arm64.zip`, `webrtc-ios-simulator-arm64.zip`
 
 | Path | What |
 |---|---|
-| `lib/libwebrtc.a` | the `//:webrtc` target and the Objective-C SDK (`RTCPeerConnectionFactory` and the rest, as ordinary archive members with their debug info; link with `-ObjC` so the SDK's categories load). C++ symbols are visible (`rtc_enable_symbol_export=true`), built against Apple's libc++ (`use_custom_libcxx=false`) |
+| `lib/libwebrtc.a` | the `//:webrtc` target and the Objective-C SDK (`RTCPeerConnectionFactory` and the rest, as ordinary archive members with their debug info; link with `-ObjC` so the SDK's categories load). C++ symbols are visible (`rtc_enable_symbol_export=true`), built against Apple's libc++ (`use_custom_libcxx=false`). It also holds the Rust code libwebrtc builds (WebRTC's crates, the cxx bridge, Chromium's allocator shim) and the Rust standard library they need (`core`, `alloc`, `std` and their dependencies, built in-tree with `panic=abort`), taken from the rlibs the upstream link uses: no Rust toolchain or extra library is needed to link |
 | `include/` | the headers of `api/`, `pc/`, `rtc_base/`, `modules/`, `media/`, `call/`, `p2p/`, `sdk/objc/` (with the `+Private.h` and native headers) and the rest of libwebrtc, `third_party/abseil-cpp`, `third_party/boringssl/src/include`, `third_party/libyuv/include` and the other third-party headers they include, and the generated headers |
 | `defines.txt` | the preprocessor defines the library was compiled with |
 | `frameworks.txt` | the linker flags for the system frameworks and libraries the SDK links (`-framework …`, `-l…`), read from the linked SDK binary |
@@ -57,7 +57,10 @@ GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG
   the clang driver in one compile-and-link command, write it `-Wl,-ObjC`: there `-ObjC` means "compile as Objective-C".
 - Add the flags in `frameworks.txt` to `OTHER_LDFLAGS` (system frameworks such as
   AVFoundation, AudioToolbox, VideoToolbox, Metal and Network, and system libraries).
-  libc++ comes with `CLANG_CXX_LIBRARY`.
+  libc++ comes with `CLANG_CXX_LIBRARY`. The list is read from a binary that links the Rust
+  code too, so it covers what the Rust standard library needs; no other flag is required.
+- An app that also links its own Rust static library carries a second Rust standard
+  library; its unmangled symbols (such as `rust_eh_personality`) can then be defined twice.
 - Each build compiles and links one Objective-C++ file against the zip's `include/` and
   `lib/` with exactly these settings before it is packaged.
 
