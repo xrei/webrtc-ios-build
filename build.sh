@@ -152,20 +152,6 @@ stage_dir() { echo "$WORK/stage/$(stage_name "$1")"; }
 
 sdk_for() { if [ "$1" = device ]; then echo iphoneos; else echo iphonesimulator; fi; }
 
-# The Rust target triple of a slice (Chromium's rust_abi_target).
-rust_triple() {
-  [ "$TARGET_CPU" = arm64 ] || die "no Rust target triple for $TARGET_CPU"
-  if [ "$1" = device ]; then echo aarch64-apple-ios; else echo aarch64-apple-ios-sim; fi
-}
-
-# True if version $1 <= version $2 (dotted numbers).
-version_le() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
-    split(a, x, "."); split(b, y, ".")
-    for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 }
-    exit 0 }'
-}
-
 # Prints LC_BUILD_VERSION of an object as "<platform> <minos>".
 build_version() {
   xcrun otool -l "$1" | awk '/LC_BUILD_VERSION/ {f=1} f && /platform/ {p=$2} f && /minos/ {print p, $2; exit}'
@@ -385,66 +371,14 @@ phase_merge() {
     rm -rf "$out/obj/libwebrtc.a" "$out/WebRTC.framework" "$out/WebRTC.framework.dSYM" "$SRC/resources"
   fi
 
+  # rtc_rust=false (gn-args.txt): upstream does not link Rust into the static library yet.
+  if [ -n "$(find "$out" \( -name '*.rlib' -o -name '*.rcgu.o' \) -type f | head -n 1)" ]; then
+    die "Rust objects in $out: the static library has no place for them (rtc_rust must stay false)"
+  fi
   # Ordinary archive members keep their DWARF; -ObjC (README) loads the SDK categories.
-  # rustc's own objects are taken from the rlibs below, not from the *.rcgu.o copies that
-  # -Csplit-debuginfo=unpacked leaves next to each rlib.
-  find "$out/obj" -name '*.o' -type f -not -path "$out/obj/third_party/nasm/*" -not -name '*.rcgu.o' |
+  find "$out/obj" -name '*.o' -type f -not -path "$out/obj/third_party/nasm/*" |
     LC_ALL=C sort > "$tmp/all.list"
   grep -qF "$out/obj/sdk/" "$tmp/all.list" || die "no SDK objects"
-  local o b orphans=
-  while read -r o; do
-    b=$(basename "$o")
-    [ -f "$(dirname "$o")/${b%%.*}.rlib" ] || orphans="$orphans $o"
-  done < <(find "$out/obj" -name '*.rcgu.o' -type f)
-  [ -z "$orphans" ] || die "Rust objects with no rlib next to them:$orphans"
-
-  # Rust: the GN link passes rlibs to the linker, so their objects go in as members too:
-  # every crate under obj/ (WebRTC's crates, cxx, the allocator shim) and the standard
-  # library built in-tree (//build/rust/std), minus the crates Chromium never links into C++.
-  local triple std rlib n=0 d names
-  triple=$(rust_triple "$env")
-  # The standard library is built in-tree into local_rustc_sysroot, or is the toolchain's prebuilt one.
-  std=
-  for d in "$out/local_rustc_sysroot/lib/rustlib/$triple/lib" "$SRC/third_party/rust-toolchain/lib/rustlib/$triple/lib"; do
-    if [ -n "$(find "$d" -maxdepth 1 -name 'libcore*.rlib' 2>/dev/null | head -n 1)" ]; then
-      std=$d
-      break
-    fi
-  done
-  if [ -z "$std" ]; then
-    ls -la "$out/local_rustc_sysroot/lib/rustlib/$triple/lib" "$SRC/third_party/rust-toolchain/lib/rustlib" 2>&1 | head -n 60 >&2
-    find "$out" "$SRC/third_party/rust-toolchain" -name 'libcore*' 2>/dev/null | head -n 20 >&2
-    die "no Rust standard library (libcore*.rlib) for $triple"
-  fi
-  echo "Rust standard library: $std"
-  # Crate file names: lib<crate>_<crate>.rlib in-tree (Chromium's std rules), lib<crate>-<hash>.rlib prebuilt.
-  (cd "$std" && ls -1 -- *.rlib | tr '\n' ' '); echo
-  {
-    find "$out/obj" -name '*.rlib' -type f
-    # panic=abort: panic_unwind is never linked.
-    find "$std" -maxdepth 1 -name '*.rlib' \( -type f -o -type l \) |
-      grep -v -E '/lib(profiler_builtins|rustc_std_workspace_(alloc|core|std)|getopts|test|proc_macro|sysroot|panic_unwind)([-_][^/]*)?\.rlib$' || true
-  } | LC_ALL=C sort > "$tmp/rlibs.list"
-  for d in core alloc std compiler_builtins panic_abort; do
-    grep -qE "^$std/lib$d(_$d)?([-_][0-9a-f]+)?\.rlib$" "$tmp/rlibs.list" || die "no lib$d.rlib in $std"
-  done
-  : > "$tmp/rust.list"
-  while read -r rlib; do
-    n=$((n + 1))
-    rlib=$(cd "$(dirname "$rlib")" && pwd)/$(basename "$rlib")
-    # One directory per rlib: member names repeat across rlibs (lib.rmeta and others).
-    d=$tmp/rust/$n-$(basename "$rlib" .rlib)
-    mkdir -p "$d"
-    names=$(xcrun ar t "$rlib" | grep '\.o$' || true)
-    [ -n "$names" ] || continue
-    [ -z "$(echo "$names" | LC_ALL=C sort | uniq -d)" ] || die "$rlib has two members with one name"
-    (cd "$d" && xcrun ar x "$rlib")
-    find "$d" -type f -name '*.o' | LC_ALL=C sort > "$d.list"
-    [ "$(wc -l < "$d.list")" -eq "$(echo "$names" | wc -l)" ] || die "could not extract the objects of $rlib"
-    cat "$d.list" >> "$tmp/rust.list"
-  done < "$tmp/rlibs.list"
-  echo "Rust: $(wc -l < "$tmp/rust.list" | tr -d ' ') objects from $n rlibs ($(grep -c "^$std/" "$tmp/rlibs.list") of the standard library)"
-  cat "$tmp/rust.list" >> "$tmp/all.list"
 
   xcrun libtool -static -no_warning_for_no_symbols -o "$lib" -filelist "$tmp/all.list"
   echo "libwebrtc.a: $(wc -l < "$tmp/all.list" | tr -d ' ') objects, $(du -h "$lib" | cut -f1)"
@@ -456,17 +390,6 @@ phase_merge() {
   if [ -n "$dups" ]; then
     echo "$dups" | head -n 50 >&2
     die "libwebrtc.a defines $(echo "$dups" | wc -l | tr -d ' ') symbol(s) more than once"
-  fi
-  # Every Rust symbol a member needs (v0-mangled, the allocator and personality names, the
-  # cxx bridge) must be defined in the archive: no system library provides them.
-  local missing
-  xcrun nm -u "$lib" | grep -E '^(__R|___rust_|___rdl_|___rg_|_rust_|_cxxbridge)' |
-    LC_ALL=C sort -u > "$tmp/rust-undefined.txt" || true
-  awk '/ external / {print $NF}' "$tmp/nm.txt" | LC_ALL=C sort -u > "$tmp/defined.txt"
-  missing=$(LC_ALL=C comm -23 "$tmp/rust-undefined.txt" "$tmp/defined.txt")
-  if [ -n "$missing" ]; then
-    echo "$missing" | head -n 50 >&2
-    die "libwebrtc.a leaves $(echo "$missing" | wc -l | tr -d ' ') Rust symbol(s) undefined"
   fi
   # Chromium's own libc++ would clash with the app's.
   if xcrun nm -j "$lib" | grep -q '__Cr'; then
@@ -492,18 +415,10 @@ phase_merge() {
   case " $want " in *" $platform "*) ;; *) die "objects are for platform '$platform', not $env" ;; esac
   [ "$minos" = "$IOS_DEPLOYMENT_TARGET" ] || die "objects have minos $minos, not $IOS_DEPLOYMENT_TARGET"
   echo "platform $platform, minos $minos"
-  # rustc stamps its target's default minos, which may be lower than ours but never higher.
-  first=$(grep -m 1 -E '/[0-9]+-libcore(_core)?([-_][0-9a-f]+)?/' "$tmp/rust.list") || die "no objects from libcore.rlib"
-  build=$(build_version "$first")
-  platform=${build% *}
-  minos=${build#* }
-  case " $want " in *" $platform "*) ;; *) die "Rust objects are for platform '$platform', not $env" ;; esac
-  version_le "$minos" "$IOS_DEPLOYMENT_TARGET" || die "Rust objects have minos $minos, above $IOS_DEPLOYMENT_TARGET"
-  echo "Rust: platform $platform, minos $minos"
 
   rm -rf "$tmp"
   if [ "$FREE_DISK" = 1 ]; then
-    find "$out" \( -name '*.o' -o -name '*.a' -o -name '*.rlib' \) -type f -delete
+    find "$out" \( -name '*.o' -o -name '*.a' \) -type f -delete
   fi
 }
 

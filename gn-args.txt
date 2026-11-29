@@ -28,6 +28,11 @@ rtc_use_h264=false
 rtc_use_h265=false
 rtc_libvpx_build_vp9=false
 
+# No Rust: upstream does not link Rust into the static library yet (bugs.webrtc.org/430260876).
+# The only Rust in the library, the corruption-detection RTP header extension, then uses
+# its C++ implementation (WEBRTC_WITHOUT_RUST); the other Rust targets are tests.
+rtc_rust=false
+
 # No tests, examples or tools.
 rtc_include_tests=false
 rtc_build_examples=false
