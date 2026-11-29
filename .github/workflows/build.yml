@@ -1,0 +1,207 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Release revision (digits): the release is tagged m<milestone>.<branch>.<revision>"
+        required: true
+        type: string
+      publish:
+        description: "Publish a tagged release (main only); off stops at the build artifacts"
+        required: false
+        type: boolean
+        default: false
+      build_tool:
+        description: "Build tool"
+        required: false
+        type: choice
+        options: [siso, ninja]
+        default: siso
+
+permissions: {}
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  XCODE_APP: /Applications/Xcode_27.2.app
+
+jobs:
+  check:
+    name: check inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tag
+        name: Validate the revision and name the tag
+        env:
+          REVISION: ${{ inputs.revision }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$REVISION" =~ ^[0-9]{1,6}$ ]]; then
+            echo "::error::revision must be 1 to 6 digits"
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::releases are published only from main, not $GITHUB_REF"
+            exit 1
+          fi
+          milestone=$(grep -E '^WEBRTC_MILESTONE=[0-9]+$' VERSION | cut -d= -f2)
+          branch=$(grep -E '^WEBRTC_BRANCH_NUMBER=[0-9]+$' VERSION | cut -d= -f2)
+          [ -n "$milestone" ] && [ -n "$branch" ]
+          tag="m${milestone}.${branch}.$((10#$REVISION))"
+          if git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.environment }})
+    needs: check
+    runs-on: xcode-27
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [device, simulator]
+    steps:
+      - name: Free disk space
+        run: |
+          set -uo pipefail
+          df -h /
+          keep=$(cd "$XCODE_APP" && pwd -P) || { echo "::error::$XCODE_APP is not installed"; exit 1; }
+          sudo xcode-select -s "$XCODE_APP"
+          # Other Xcodes (and the symlinks to them).
+          for app in /Applications/Xcode*.app; do
+            real=$(cd "$app" 2>/dev/null && pwd -P) || real=
+            if [ "$real" != "$keep" ]; then
+              echo "removing $app"
+              sudo rm -rf "$app"
+            fi
+          done
+          # Simulator runtimes, except the one matching the selected SDK.
+          sim_sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          xcrun simctl runtime list -j 2>/dev/null |
+            python3 -I -c '
+          import json, sys
+          for rid, r in json.load(sys.stdin).items():
+              keep = r.get("version") == sys.argv[1] and "iphonesimulator" in r.get("platformIdentifier", "").lower()
+              if not keep:
+                  print(rid)
+          ' "$sim_sdk" |
+            while read -r id; do
+              echo "deleting simulator runtime $id"
+              xcrun simctl runtime delete "$id" || true
+            done
+          sudo rm -rf ~/Library/Developer/CoreSimulator/Caches
+          # Toolchains this build does not use.
+          sudo rm -rf ~/Library/Android /usr/local/share/android-sdk \
+            ~/.dotnet /usr/local/share/dotnet \
+            ~/hostedtoolcache/CodeQL ~/hostedtoolcache/go ~/hostedtoolcache/Ruby \
+            ~/.ghcup ~/.cargo ~/.rustup \
+            /Library/Java/JavaVirtualMachines || true
+          df -h /
+          free_gb=$(df -g / | awk 'NR==2 {print $4}')
+          if [ "$free_gb" -lt 25 ]; then
+            echo "::error::only ${free_gb} GB free after cleanup; the build needs about 25 GB"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+
+      - name: Build
+        env:
+          TARGET_ENVIRONMENT: ${{ matrix.environment }}
+          REVISION: ${{ inputs.revision }}
+          BUILD_TOOL: ${{ inputs.build_tool }}
+          FREE_DISK: "1"
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9]{1,6}$ ]]
+          export REVISION=$((10#$REVISION))
+          ./build.sh --env "$TARGET_ENVIRONMENT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webrtc-ios-${{ matrix.environment }}-arm64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+            dist/*.manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    needs: [check, build]
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: webrtc-ios-*-arm64
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -c ./*.zip.sha256
+          sha256sum webrtc-ios-device-arm64.zip webrtc-ios-simulator-arm64.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^m[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["upstream"]["commit"])' webrtc-ios-device-arm64.manifest.json)
+          {
+            echo "Static libwebrtc for iOS arm64 (device and simulator)."
+            echo
+            echo "Upstream commit: $commit"
+            echo "Built by: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file notes.md \
+            webrtc-ios-device-arm64.zip \
+            webrtc-ios-simulator-arm64.zip \
+            SHA256SUMS \
+            webrtc-ios-device-arm64.manifest.json \
+            webrtc-ios-simulator-arm64.manifest.json

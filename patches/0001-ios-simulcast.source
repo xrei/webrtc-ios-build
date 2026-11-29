@@ -1,0 +1,19 @@
+# 0001-ios-simulcast
+#
+# Purpose: simulcast with the ObjC encoder factories. Adds
+#   RTCVideoEncoderFactorySimulcast (wraps webrtc::SimulcastEncoderAdapter around a
+#   primary and a fallback RTCVideoEncoderFactory) and RTCVideoEncoderSimulcast, and
+#   makes RTCDefaultVideoEncoderFactory list codecs with their scalability modes.
+# Origin: ios_simulcast.patch from https://github.com/shiguredo-webrtc-build/webrtc-build,
+#   tag m158.8127.1.0 (commit e60fe55f9c9c4dd6b02a12479107602a36b0951f), built there on
+#   the same upstream commit as this repository.
+# License: Apache License 2.0 ("All patches are licensed under the Apache License 2.0",
+#   patches/README.md of that repository). build.sh ships that repository's LICENSE
+#   and NOTICE files next to the patch in every zip.
+#
+# build.sh downloads the file below, refuses it unless its git blob id matches, and
+# applies it unmodified with `git apply`; a patch that does not apply fails the build.
+url=https://raw.githubusercontent.com/shiguredo-webrtc-build/webrtc-build/e60fe55f9c9c4dd6b02a12479107602a36b0951f/patches/ios_simulcast.patch
+git_blob=77ce49ccfbed73f6f1ff3bb6438825f1b73d538a
+license_url=https://raw.githubusercontent.com/shiguredo-webrtc-build/webrtc-build/e60fe55f9c9c4dd6b02a12479107602a36b0951f/LICENSE
+notice_url=https://raw.githubusercontent.com/shiguredo-webrtc-build/webrtc-build/e60fe55f9c9c4dd6b02a12479107602a36b0951f/NOTICE

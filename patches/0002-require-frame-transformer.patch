@@ -1,0 +1,657 @@
+0002-require-frame-transformer
+
+Purpose: a fail-closed switch for frame transformers. A new CryptoOptions field,
+frame_transformer.require_frame_transformer (ObjC:
+RTCCryptoOptions.frameTransformerRequireFrameTransformer), drops every outgoing and
+incoming media frame that would take a path with no FrameTransformerInterface attached:
+video send (RTPSenderVideo::SendEncodedImage), video receive
+(RtpVideoStreamReceiver2::OnAssembledFrame, also when only a FrameDecryptor is set),
+audio send (ChannelSend::SendData) and audio receive (ChannelReceive::ReceivePacket),
+and the short-circuit branch of each of the four frame transformer delegates. Each
+drop is counted per site in process-wide counters
+(webrtc::DroppedUntransformedFrameCount, ObjC
++[RTCCryptoOptions droppedUntransformedFrameCounts]) and logged on the 1st, 2nd,
+4th, 8th... drop. Off by default: behaviour is unchanged unless the field is set.
+Telephone-event (DTMF) packets are not media frames and are not affected. The
+audio-receive counter counts dropped RTP packets (padding and empty ones included),
+not frames.
+Origin: written for this build, modelled on upstream's
+CryptoOptions::SFrame::require_frame_encryption and placed next to its checks.
+License: BSD 3-Clause, see LICENSE of webrtc-ios-build (shipped as
+licenses/webrtc-ios-build-LICENSE).
+
+diff --git a/api/crypto/BUILD.gn b/api/crypto/BUILD.gn
+index 784ab83..dff885d 100644
+--- a/api/crypto/BUILD.gn
++++ b/api/crypto/BUILD.gn
+@@ -25,6 +25,7 @@ rtc_library("options") {
+   deps = [
+     "..:field_trials_view",
+     "../../rtc_base:checks",
++    "../../rtc_base:logging",
+     "../../rtc_base:ssl_adapter",
+     "../../rtc_base/system:rtc_export",
+     "//third_party/abseil-cpp/absl/algorithm:container",
+diff --git a/api/crypto/crypto_options.cc b/api/crypto/crypto_options.cc
+index 1549e69..32dda34 100644
+--- a/api/crypto/crypto_options.cc
++++ b/api/crypto/crypto_options.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "api/crypto/crypto_options.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <optional>
+ #include <set>
+@@ -20,10 +21,41 @@
+ #include "absl/algorithm/container.h"
+ #include "api/field_trials_view.h"
+ #include "rtc_base/checks.h"
++#include "rtc_base/logging.h"
+ #include "rtc_base/ssl_stream_adapter.h"
+ 
+ namespace webrtc {
+ 
++namespace {
++
++std::atomic<uint64_t> g_dropped_untransformed_frames
++    [kUntransformedFrameSiteCount];
++
++}  // namespace
++
++void CountDroppedUntransformedFrame(UntransformedFrameSite site) {
++  const int index = static_cast<int>(site);
++  RTC_DCHECK_GE(index, 0);
++  RTC_DCHECK_LT(index, kUntransformedFrameSiteCount);
++  const uint64_t count = g_dropped_untransformed_frames[index].fetch_add(
++                             1, std::memory_order_relaxed) +
++                         1;
++  // Log the 1st, 2nd, 4th, 8th... drop so a missing transformer is visible
++  // without flooding the log.
++  if ((count & (count - 1)) == 0) {
++    RTC_LOG(LS_WARNING) << "Dropped " << count
++                        << " media frame(s) with no frame transformer at site "
++                        << index << " (require_frame_transformer is set).";
++  }
++}
++
++uint64_t DroppedUntransformedFrameCount(UntransformedFrameSite site) {
++  const int index = static_cast<int>(site);
++  RTC_DCHECK_GE(index, 0);
++  RTC_DCHECK_LT(index, kUntransformedFrameSiteCount);
++  return g_dropped_untransformed_frames[index].load(std::memory_order_relaxed);
++}
++
+ CryptoOptions::CryptoOptions() {}
+ 
+ // static
+@@ -87,6 +119,9 @@ bool CryptoOptions::operator==(const CryptoOptions& other) const {
+     struct SFrame {
+       bool require_frame_encryption;
+     } sframe;
++    struct FrameTransformer {
++      bool require_frame_transformer;
++    } frame_transformer;
+     EphemeralKeyExchangeCipherGroups ephemeral_key_exchange_cipher_groups;
+   };
+   static_assert(sizeof(data_being_tested_for_equality) == sizeof(*this),
+@@ -104,6 +139,8 @@ bool CryptoOptions::operator==(const CryptoOptions& other) const {
+          srtp.cryptex_policy == other.srtp.cryptex_policy &&
+          sframe.require_frame_encryption ==
+              other.sframe.require_frame_encryption &&
++         frame_transformer.require_frame_transformer ==
++             other.frame_transformer.require_frame_transformer &&
+          ephemeral_key_exchange_cipher_groups ==
+              other.ephemeral_key_exchange_cipher_groups;
+ }
+diff --git a/api/crypto/crypto_options.h b/api/crypto/crypto_options.h
+index 057c5f6..0bf5c8f 100644
+--- a/api/crypto/crypto_options.h
++++ b/api/crypto/crypto_options.h
+@@ -86,6 +86,14 @@ struct RTC_EXPORT CryptoOptions {
+     bool require_frame_encryption = false;
+   } sframe;
+ 
++  // Options for media frames that pass through FrameTransformerInterface.
++  struct FrameTransformer {
++    // If set, every outgoing and incoming media frame that would take a path
++    // with no frame transformer attached (none set, or one that asked to be
++    // short-circuited) is dropped instead of being packetized or decoded.
++    bool require_frame_transformer = false;
++  } frame_transformer;
++
+   // Cipher groups used by DTLS when establishing an ephemeral key during
+   // handshake.
+   class RTC_EXPORT EphemeralKeyExchangeCipherGroups {
+@@ -123,6 +131,22 @@ struct RTC_EXPORT CryptoOptions {
+   } ephemeral_key_exchange_cipher_groups;
+ };
+ 
++// Send and receive paths that drop frames under
++// CryptoOptions::FrameTransformer::require_frame_transformer.
++enum class UntransformedFrameSite {
++  kVideoSend = 0,
++  kVideoReceive = 1,
++  kAudioSend = 2,
++  kAudioReceive = 3,
++};
++inline constexpr int kUntransformedFrameSiteCount = 4;
++
++// Counts one frame dropped at `site`; thread-safe, process-wide.
++RTC_EXPORT void CountDroppedUntransformedFrame(UntransformedFrameSite site);
++
++// Frames dropped at `site` since process start.
++RTC_EXPORT uint64_t DroppedUntransformedFrameCount(UntransformedFrameSite site);
++
+ }  // namespace webrtc
+ 
+ #endif  // API_CRYPTO_CRYPTO_OPTIONS_H_
+diff --git a/audio/channel_receive.cc b/audio/channel_receive.cc
+index 875de92..a1d20ad 100644
+--- a/audio/channel_receive.cc
++++ b/audio/channel_receive.cc
+@@ -417,7 +417,8 @@ void ChannelReceive::InitFrameTransformerDelegate(
+   frame_transformer_delegate_ =
+       make_ref_counted<ChannelReceiveFrameTransformerDelegate>(
+           std::move(receive_audio_callback), std::move(frame_transformer),
+-          worker_thread_);
++          worker_thread_,
++          crypto_options_.frame_transformer.require_frame_transformer);
+   frame_transformer_delegate_->Init();
+ }
+ 
+@@ -810,6 +811,8 @@ void ChannelReceive::ReceivePacket(const uint8_t* packet,
+                                                 : "x-unknown");
+     frame_transformer_delegate_->Transform(payload_data, header, remote_ssrc_,
+                                            mime_type.str(), receive_time);
++  } else if (crypto_options_.frame_transformer.require_frame_transformer) {
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kAudioReceive);
+   } else {
+     OnReceivedPayloadData(payload_data, header, receive_time);
+   }
+diff --git a/audio/channel_receive_frame_transformer_delegate.cc b/audio/channel_receive_frame_transformer_delegate.cc
+index 40372bc..e89b02f 100644
+--- a/audio/channel_receive_frame_transformer_delegate.cc
++++ b/audio/channel_receive_frame_transformer_delegate.cc
+@@ -20,6 +20,7 @@
+ #include <variant>
+ 
+ #include "absl/base/nullability.h"
++#include "api/crypto/crypto_options.h"
+ #include "api/frame_transformer_interface.h"
+ #include "api/rtp_headers.h"
+ #include "api/scoped_refptr.h"
+@@ -145,10 +146,12 @@ class TransformableIncomingAudioFrame
+ ChannelReceiveFrameTransformerDelegate::ChannelReceiveFrameTransformerDelegate(
+     ReceiveFrameCallback receive_frame_callback,
+     scoped_refptr<FrameTransformerInterface> frame_transformer,
+-    TaskQueueBase* absl_nonnull channel_receive_thread)
++    TaskQueueBase* absl_nonnull channel_receive_thread,
++    bool require_frame_transformer)
+     : receive_frame_callback_(std::move(receive_frame_callback)),
+       frame_transformer_(std::move(frame_transformer)),
+-      channel_receive_thread_(channel_receive_thread) {
++      channel_receive_thread_(channel_receive_thread),
++      require_frame_transformer_(require_frame_transformer) {
+   RTC_DCHECK(receive_frame_callback_);
+ }
+ 
+@@ -172,7 +175,9 @@ void ChannelReceiveFrameTransformerDelegate::Transform(
+     const std::string& codec_mime_type,
+     Timestamp receive_time) {
+   RTC_DCHECK_RUN_ON(&sequence_checker_);
+-  if (short_circuit_) {
++  if (short_circuit_ && require_frame_transformer_) {
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kAudioReceive);
++  } else if (short_circuit_) {
+     if (receive_frame_callback_) {
+       receive_frame_callback_(packet, header, receive_time);
+     }
+diff --git a/audio/channel_receive_frame_transformer_delegate.h b/audio/channel_receive_frame_transformer_delegate.h
+index 3165b0e..c6f6793 100644
+--- a/audio/channel_receive_frame_transformer_delegate.h
++++ b/audio/channel_receive_frame_transformer_delegate.h
+@@ -41,7 +41,8 @@ class ChannelReceiveFrameTransformerDelegate : public TransformedFrameCallback {
+   ChannelReceiveFrameTransformerDelegate(
+       ReceiveFrameCallback receive_frame_callback,
+       scoped_refptr<FrameTransformerInterface> frame_transformer,
+-      TaskQueueBase* absl_nonnull channel_receive_thread);
++      TaskQueueBase* absl_nonnull channel_receive_thread,
++      bool require_frame_transformer = false);
+ 
+   // Registers `this` as callback for `frame_transformer_`, to get the
+   // transformed frames.
+@@ -83,6 +84,8 @@ class ChannelReceiveFrameTransformerDelegate : public TransformedFrameCallback {
+   scoped_refptr<FrameTransformerInterface> frame_transformer_
+       RTC_GUARDED_BY(sequence_checker_);
+   TaskQueueBase* const channel_receive_thread_;
++  // If set, frames are dropped instead of short-circuited.
++  const bool require_frame_transformer_;
+   bool short_circuit_ RTC_GUARDED_BY(sequence_checker_) = false;
+ };
+ 
+diff --git a/audio/channel_send.cc b/audio/channel_send.cc
+index bebe4d0..1c708d9 100644
+--- a/audio/channel_send.cc
++++ b/audio/channel_send.cc
+@@ -418,6 +418,11 @@ int32_t ChannelSend::SendData(
+         csrcs_override.has_value() ? *csrcs_override : csrcs_);
+     return 0;
+   }
++  if (crypto_options_.frame_transformer.require_frame_transformer) {
++    // Report success so that the encoder keeps running.
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kAudioSend);
++    return 0;
++  }
+   Buffer payload(payloadData, payloadSize);
+   std::vector<uint32_t> csrcs = csrcs_override.value_or(csrcs_);
+   worker_thread_->PostTask(SafeTask(
+@@ -1030,7 +1035,8 @@ void ChannelSend::InitFrameTransformerDelegate(
+   frame_transformer_delegate_ =
+       make_ref_counted<ChannelSendFrameTransformerDelegate>(
+           std::move(send_audio_callback), std::move(frame_transformer),
+-          worker_thread_);
++          worker_thread_,
++          crypto_options_.frame_transformer.require_frame_transformer);
+   frame_transformer_delegate_->Init();
+ }
+ 
+diff --git a/audio/channel_send_frame_transformer_delegate.cc b/audio/channel_send_frame_transformer_delegate.cc
+index 4f3673a..723a3d8 100644
+--- a/audio/channel_send_frame_transformer_delegate.cc
++++ b/audio/channel_send_frame_transformer_delegate.cc
+@@ -20,6 +20,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "api/crypto/crypto_options.h"
+ #include "api/frame_transformer_interface.h"
+ #include "api/scoped_refptr.h"
+ #include "api/sequence_checker.h"
+@@ -207,10 +208,12 @@ class TransformableOutgoingAudioFrame
+ ChannelSendFrameTransformerDelegate::ChannelSendFrameTransformerDelegate(
+     SendFrameCallback send_frame_callback,
+     scoped_refptr<FrameTransformerInterface> frame_transformer,
+-    TaskQueueBase* send_queue)
++    TaskQueueBase* send_queue,
++    bool require_frame_transformer)
+     : send_frame_callback_(std::move(send_frame_callback)),
+       frame_transformer_(std::move(frame_transformer)),
+-      send_queue_(send_queue) {}
++      send_queue_(send_queue),
++      require_frame_transformer_(require_frame_transformer) {}
+ 
+ void ChannelSendFrameTransformerDelegate::Init() {
+   frame_transformer_->RegisterTransformedFrameCallback(
+@@ -242,6 +245,10 @@ void ChannelSendFrameTransformerDelegate::Transform(
+       /*sequence_number=*/std::nullopt, audio_level_dbov);
+   {
+     MutexLock lock(&send_lock_);
++    if (short_circuit_ && require_frame_transformer_) {
++      CountDroppedUntransformedFrame(UntransformedFrameSite::kAudioSend);
++      return;
++    }
+     if (short_circuit_) {
+       scoped_refptr<ChannelSendFrameTransformerDelegate> delegate(this);
+       send_queue_->PostTask(
+diff --git a/audio/channel_send_frame_transformer_delegate.h b/audio/channel_send_frame_transformer_delegate.h
+index ba28554..b6f7312 100644
+--- a/audio/channel_send_frame_transformer_delegate.h
++++ b/audio/channel_send_frame_transformer_delegate.h
+@@ -47,7 +47,8 @@ class ChannelSendFrameTransformerDelegate : public TransformedFrameCallback {
+   ChannelSendFrameTransformerDelegate(
+       SendFrameCallback send_frame_callback,
+       scoped_refptr<FrameTransformerInterface> frame_transformer,
+-      TaskQueueBase* send_queue);
++      TaskQueueBase* send_queue,
++      bool require_frame_transformer = false);
+ 
+   // Registers `this` as callback for `frame_transformer_`, to get the
+   // transformed frames.
+@@ -89,6 +90,8 @@ class ChannelSendFrameTransformerDelegate : public TransformedFrameCallback {
+   SendFrameCallback send_frame_callback_ RTC_GUARDED_BY(send_lock_);
+   scoped_refptr<FrameTransformerInterface> frame_transformer_;
+   TaskQueueBase* const send_queue_;
++  // If set, frames are dropped instead of short-circuited.
++  const bool require_frame_transformer_;
+   bool short_circuit_ RTC_GUARDED_BY(send_lock_) = false;
+ };
+ 
+diff --git a/call/rtp_video_sender.cc b/call/rtp_video_sender.cc
+index a9cb5f1..c56ec44 100644
+--- a/call/rtp_video_sender.cc
++++ b/call/rtp_video_sender.cc
+@@ -365,6 +365,8 @@ std::vector<RtpStreamSender> CreateRtpStreamSenders(
+     video_config.frame_encryptor = frame_encryptor;
+     video_config.require_frame_encryption =
+         crypto_options.sframe.require_frame_encryption;
++    video_config.require_frame_transformer =
++        crypto_options.frame_transformer.require_frame_transformer;
+     video_config.sframe_required_by_negotiation =
+         rtp_config.sframe_options.required;
+     video_config.sframe_encryption_config =
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video.cc b/modules/rtp_rtcp/source/rtp_sender_video.cc
+index abcbfce..9aebb59 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video.cc
++++ b/modules/rtp_rtcp/source/rtp_sender_video.cc
+@@ -26,6 +26,7 @@
+ #include "absl/algorithm/container.h"
+ #include "absl/container/inlined_vector.h"
+ #include "absl/memory/memory.h"
++#include "api/crypto/crypto_options.h"
+ #include "api/crypto/frame_encryptor_interface.h"
+ #include "api/field_trials_view.h"
+ #include "api/frame_transformer_interface.h"
+@@ -194,6 +195,7 @@ RTPSenderVideo::RTPSenderVideo(const Config& config)
+       post_encode_overhead_bitrate_(/*max_window_size=*/TimeDelta::Seconds(1)),
+       frame_encryptor_(config.frame_encryptor),
+       require_frame_encryption_(config.require_frame_encryption),
++      require_frame_transformer_(config.require_frame_transformer),
+       sframe_required_by_negotiation_(config.sframe_required_by_negotiation),
+       sframe_encryption_config_(config.sframe_encryption_config),
+       generic_descriptor_auth_experiment_(
+@@ -211,7 +213,8 @@ RTPSenderVideo::RTPSenderVideo(const Config& config)
+                     !config.field_trials->IsDisabled(
+                         "WebRTC-MediaTaskQueuePriorities")
+                         ? TaskQueueFactory::Priority::kVideo
+-                        : TaskQueueFactory::Priority::kNormal)
++                        : TaskQueueFactory::Priority::kNormal,
++                    config.require_frame_transformer)
+               : nullptr) {
+   if (frame_transformer_delegate_)
+     frame_transformer_delegate_->Init();
+@@ -982,6 +985,10 @@ bool RTPSenderVideo::SendEncodedImage(int payload_type,
+         payload_type, codec_type, rtp_timestamp, encoded_image, video_header,
+         expected_retransmission_time, csrcs);
+   }
++  if (require_frame_transformer_) {
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kVideoSend);
++    return false;
++  }
+   return SendVideoFrame(payload_type, codec_type,
+                         RtpTimestampInfo(RtpTimestampWithOffset{rtp_timestamp}),
+                         encoded_image.CaptureTime(), encoded_image,
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video.h b/modules/rtp_rtcp/source/rtp_sender_video.h
+index 27b3861..171bf28 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video.h
++++ b/modules/rtp_rtcp/source/rtp_sender_video.h
+@@ -87,6 +87,9 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
+     size_t fec_overhead_bytes = 0;  // Per packet max FEC overhead.
+     FrameEncryptorInterface* frame_encryptor = nullptr;
+     bool require_frame_encryption = false;
++    // Drop every frame that would be sent without passing through
++    // `frame_transformer`.
++    bool require_frame_transformer = false;
+     bool enable_retransmit_all_layers = false;
+     std::optional<int> red_payload_type;
+     const FieldTrialsView* field_trials = nullptr;
+@@ -286,6 +289,7 @@ class RTPSenderVideo : public RTPVideoFrameSenderInterface {
+   // initialized frame_encryptor_ before being sent out of the network.
+   // Otherwise these payloads will be dropped.
+   const bool require_frame_encryption_;
++  const bool require_frame_transformer_;
+   const bool sframe_required_by_negotiation_;
+   const std::optional<SframeEncryptionConfig> sframe_encryption_config_;
+   // Set to true if the generic descriptor should be authenticated.
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
+index 5c2b844..44bcdde 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
++++ b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
+@@ -20,6 +20,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "api/crypto/crypto_options.h"
+ #include "api/frame_transformer_interface.h"
+ #include "api/scoped_refptr.h"
+ #include "api/sequence_checker.h"
+@@ -196,14 +197,16 @@ RTPSenderVideoFrameTransformerDelegate::RTPSenderVideoFrameTransformerDelegate(
+     uint32_t ssrc,
+     std::string rid,
+     TaskQueueFactory* task_queue_factory,
+-    TaskQueueFactory::Priority transformation_queue_priority)
++    TaskQueueFactory::Priority transformation_queue_priority,
++    bool require_frame_transformer)
+     : sender_(sender),
+       frame_transformer_(std::move(frame_transformer)),
+       ssrc_(ssrc),
+       rid_(std::move(rid)),
+       transformation_queue_(
+           task_queue_factory->CreateTaskQueue("VideoFrameTransformerQueue",
+-                                              transformation_queue_priority)) {}
++                                              transformation_queue_priority)),
++      require_frame_transformer_(require_frame_transformer) {}
+ 
+ void RTPSenderVideoFrameTransformerDelegate::Init() {
+   frame_transformer_->RegisterTransformedFrameSinkCallback(
+@@ -220,6 +223,10 @@ bool RTPSenderVideoFrameTransformerDelegate::TransformFrame(
+     const std::vector<uint32_t>& csrcs) {
+   {
+     MutexLock lock(&sender_lock_);
++    if (short_circuit_ && require_frame_transformer_) {
++      CountDroppedUntransformedFrame(UntransformedFrameSite::kVideoSend);
++      return false;
++    }
+     if (short_circuit_) {
+       sender_->SendVideoFrame(
+           payload_type, codec_type, RtpTimestampWithOffset{rtp_timestamp},
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
+index 5cf5e45..5feb0fe 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
++++ b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
+@@ -79,7 +79,8 @@ class RTPSenderVideoFrameTransformerDelegate : public TransformedFrameCallback {
+       std::string rid,
+       TaskQueueFactory* send_transport_queue,
+       TaskQueueFactory::Priority transformation_queue_priority =
+-          TaskQueueFactory::Priority::kNormal);
++          TaskQueueFactory::Priority::kNormal,
++      bool require_frame_transformer = false);
+ 
+   void Init();
+ 
+@@ -132,6 +133,8 @@ class RTPSenderVideoFrameTransformerDelegate : public TransformedFrameCallback {
+   // Used when the encoded frames arrives without a current task queue. This can
+   // happen if a hardware encoder was used.
+   std::unique_ptr<TaskQueueBase, TaskQueueDeleter> transformation_queue_;
++  // If set, frames are dropped instead of short-circuited.
++  const bool require_frame_transformer_;
+   bool short_circuit_ RTC_GUARDED_BY(sender_lock_) = false;
+ };
+ 
+diff --git a/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.cc b/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.cc
+index 9ce1abf..e236d5a 100644
+--- a/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.cc
++++ b/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.cc
+@@ -20,6 +20,7 @@
+ #include <vector>
+ 
+ #include "absl/memory/memory.h"
++#include "api/crypto/crypto_options.h"
+ #include "api/frame_transformer_interface.h"
+ #include "api/rtp_packet_infos.h"
+ #include "api/scoped_refptr.h"
+@@ -140,12 +141,14 @@ RtpVideoStreamReceiverFrameTransformerDelegate::
+         Clock* clock,
+         scoped_refptr<FrameTransformerInterface> frame_transformer,
+         TaskQueueBase* task_queue,
+-        uint32_t ssrc)
++        uint32_t ssrc,
++        bool require_frame_transformer)
+     : receiver_(receiver),
+       frame_transformer_(std::move(frame_transformer)),
+       network_thread_(task_queue),
+       ssrc_(ssrc),
+-      clock_(clock) {}
++      clock_(clock),
++      require_frame_transformer_(require_frame_transformer) {}
+ 
+ void RtpVideoStreamReceiverFrameTransformerDelegate::Init() {
+   RTC_DCHECK_RUN_ON(&network_sequence_checker_);
+@@ -163,7 +166,9 @@ void RtpVideoStreamReceiverFrameTransformerDelegate::Reset() {
+ void RtpVideoStreamReceiverFrameTransformerDelegate::TransformFrame(
+     std::unique_ptr<RtpFrameObject> frame) {
+   RTC_DCHECK_RUN_ON(&network_sequence_checker_);
+-  if (short_circuit_) {
++  if (short_circuit_ && require_frame_transformer_) {
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kVideoReceive);
++  } else if (short_circuit_) {
+     // Just pass the frame straight back.
+     receiver_->ManageFrame(std::move(frame));
+   } else {
+diff --git a/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.h b/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.h
+index 10405ad..af25281 100644
+--- a/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.h
++++ b/modules/rtp_rtcp/source/rtp_video_stream_receiver_frame_transformer_delegate.h
+@@ -45,7 +45,8 @@ class RtpVideoStreamReceiverFrameTransformerDelegate
+       Clock* clock,
+       scoped_refptr<FrameTransformerInterface> frame_transformer,
+       TaskQueueBase* task_queue,
+-      uint32_t ssrc);
++      uint32_t ssrc,
++      bool require_frame_transformer = false);
+ 
+   void Init();
+   void Reset();
+@@ -77,6 +78,8 @@ class RtpVideoStreamReceiverFrameTransformerDelegate
+   TaskQueueBase* const network_thread_;
+   const uint32_t ssrc_;
+   Clock* const clock_;
++  // If set, frames are dropped instead of short-circuited.
++  const bool require_frame_transformer_;
+   bool short_circuit_ RTC_GUARDED_BY(network_sequence_checker_) = false;
+ };
+ 
+diff --git a/sdk/objc/api/peerconnection/RTCConfiguration.mm b/sdk/objc/api/peerconnection/RTCConfiguration.mm
+index 12f5d24..4636fb6 100644
+--- a/sdk/objc/api/peerconnection/RTCConfiguration.mm
++++ b/sdk/objc/api/peerconnection/RTCConfiguration.mm
+@@ -145,6 +145,8 @@
+             config.crypto_options.srtp.enable_encrypted_rtp_header_extensions
+                   sframeRequireFrameEncryption:config.crypto_options.sframe
+                                                    .require_frame_encryption];
++    _cryptoOptions.frameTransformerRequireFrameTransformer =
++        config.crypto_options.frame_transformer.require_frame_transformer;
+ 
+     _turnLoggingId =
+         [NSString stringWithUTF8String:config.turn_logging_id.c_str()];
+@@ -304,6 +306,8 @@
+         _cryptoOptions.srtpEnableEncryptedRtpHeaderExtensions ? true : false;
+     nativeCryptoOptions.sframe.require_frame_encryption =
+         _cryptoOptions.sframeRequireFrameEncryption ? true : false;
++    nativeCryptoOptions.frame_transformer.require_frame_transformer =
++        _cryptoOptions.frameTransformerRequireFrameTransformer ? true : false;
+     nativeConfig->crypto_options = nativeCryptoOptions;
+   }
+   nativeConfig->turn_logging_id = [_turnLoggingId UTF8String];
+diff --git a/sdk/objc/api/peerconnection/RTCCryptoOptions.h b/sdk/objc/api/peerconnection/RTCCryptoOptions.h
+index 7cb028a..b48453f 100644
+--- a/sdk/objc/api/peerconnection/RTCCryptoOptions.h
++++ b/sdk/objc/api/peerconnection/RTCCryptoOptions.h
+@@ -57,6 +57,21 @@ RTC_OBJC_EXPORT
+  */
+ @property(nonatomic, assign) BOOL sframeRequireFrameEncryption;
+ 
++/**
++ * If set, every outgoing and incoming media frame that would take a path with
++ * no frame transformer attached (none set, or one that asked to be
++ * short-circuited) is dropped instead of being packetized or decoded. Not part
++ * of the designated initializer; set it after init. Default NO.
++ */
++@property(nonatomic, assign) BOOL frameTransformerRequireFrameTransformer;
++
++/**
++ * Process-wide counts of frames dropped by
++ * frameTransformerRequireFrameTransformer, keyed "videoSend", "videoReceive",
++ * "audioSend" and "audioReceive".
++ */
+++ (NSDictionary<NSString *, NSNumber *> *)droppedUntransformedFrameCounts;
++
+ /**
+  * Initializes CryptoOptions with all possible options set explicitly. This
+  * is done when converting from a native RTCConfiguration.crypto_options.
+diff --git a/sdk/objc/api/peerconnection/RTCCryptoOptions.mm b/sdk/objc/api/peerconnection/RTCCryptoOptions.mm
+index 930c5c7..00b676a 100644
+--- a/sdk/objc/api/peerconnection/RTCCryptoOptions.mm
++++ b/sdk/objc/api/peerconnection/RTCCryptoOptions.mm
+@@ -10,6 +10,8 @@
+ 
+ #import "RTCCryptoOptions.h"
+ 
++#include "api/crypto/crypto_options.h"
++
+ @implementation RTC_OBJC_TYPE (RTCCryptoOptions)
+ 
+ @synthesize srtpEnableGcmCryptoSuites = _srtpEnableGcmCryptoSuites;
+@@ -21,6 +23,23 @@
+ @synthesize srtpEnableEncryptedRtpHeaderExtensions =
+     _srtpEnableEncryptedRtpHeaderExtensions;
+ @synthesize sframeRequireFrameEncryption = _sframeRequireFrameEncryption;
++@synthesize frameTransformerRequireFrameTransformer =
++    _frameTransformerRequireFrameTransformer;
++
+++ (NSDictionary<NSString *, NSNumber *> *)droppedUntransformedFrameCounts {
++  using webrtc::DroppedUntransformedFrameCount;
++  using webrtc::UntransformedFrameSite;
++  return @{
++    @"videoSend" : @(DroppedUntransformedFrameCount(
++        UntransformedFrameSite::kVideoSend)),
++    @"videoReceive" : @(DroppedUntransformedFrameCount(
++        UntransformedFrameSite::kVideoReceive)),
++    @"audioSend" : @(DroppedUntransformedFrameCount(
++        UntransformedFrameSite::kAudioSend)),
++    @"audioReceive" : @(DroppedUntransformedFrameCount(
++        UntransformedFrameSite::kAudioReceive)),
++  };
++}
+ 
+ - (instancetype)
+          initWithSrtpEnableGcmCryptoSuites:(BOOL)srtpEnableGcmCryptoSuites
+diff --git a/video/rtp_video_stream_receiver2.cc b/video/rtp_video_stream_receiver2.cc
+index a3f72f6..30d6333 100644
+--- a/video/rtp_video_stream_receiver2.cc
++++ b/video/rtp_video_stream_receiver2.cc
+@@ -25,6 +25,7 @@
+ #include "absl/algorithm/container.h"
+ #include "absl/base/nullability.h"
+ #include "absl/functional/any_invocable.h"
++#include "api/crypto/crypto_options.h"
+ #include "api/crypto/frame_decryptor_interface.h"
+ #include "api/environment/environment.h"
+ #include "api/field_trials_view.h"
+@@ -390,7 +391,9 @@ RtpVideoStreamReceiver2::RtpVideoStreamReceiver2(
+     frame_transformer_delegate_ =
+         make_ref_counted<RtpVideoStreamReceiverFrameTransformerDelegate>(
+             this, &env_.clock(), std::move(frame_transformer),
+-            TaskQueueBase::Current(), config_.rtp.remote_ssrc);
++            TaskQueueBase::Current(), config_.rtp.remote_ssrc,
++            config_.crypto_options.frame_transformer
++                .require_frame_transformer);
+     frame_transformer_delegate_->Init();
+   }
+ }
+@@ -1184,6 +1187,14 @@ void RtpVideoStreamReceiver2::OnAssembledFrame(
+     last_assembled_frame_rtp_timestamp_ = frame->RtpTimestamp();
+   }
+ 
++  // A frame decryptor takes precedence over the transformer below, so with
++  // one set the frame would not pass through the transformer either.
++  if (config_.crypto_options.frame_transformer.require_frame_transformer &&
++      (buffered_frame_decryptor_ != nullptr || !frame_transformer_delegate_)) {
++    CountDroppedUntransformedFrame(UntransformedFrameSite::kVideoReceive);
++    return;
++  }
++
+   if (buffered_frame_decryptor_ != nullptr) {
+     buffered_frame_decryptor_->ManageEncryptedFrame(std::move(frame));
+   } else if (frame_transformer_delegate_) {
+@@ -1245,7 +1256,8 @@ void RtpVideoStreamReceiver2::SetDepacketizerToDecoderFrameTransformer(
+   frame_transformer_delegate_ =
+       make_ref_counted<RtpVideoStreamReceiverFrameTransformerDelegate>(
+           this, &env_.clock(), std::move(frame_transformer),
+-          TaskQueueBase::Current(), config_.rtp.remote_ssrc);
++          TaskQueueBase::Current(), config_.rtp.remote_ssrc,
++          config_.crypto_options.frame_transformer.require_frame_transformer);
+   frame_transformer_delegate_->Init();
+ }
+ 

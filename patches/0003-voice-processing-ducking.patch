@@ -1,0 +1,100 @@
+0003-voice-processing-ducking
+
+Purpose: control how the voice-processing I/O unit ducks other audio. Three
+RTCAudioSession properties (overridesOtherAudioDucking, otherAudioDuckingLevel,
+advancedOtherAudioDuckingEnabled) are applied as
+kAUVoiceIOProperty_OtherAudioDuckingConfiguration (iOS 17+) each time
+VoiceProcessingAudioUnit::Initialize runs. Default unchanged: with
+overridesOtherAudioDucking NO the property is never set.
+Origin: written for this build.
+License: BSD 3-Clause, see LICENSE of webrtc-ios-build (shipped as
+licenses/webrtc-ios-build-LICENSE).
+
+diff --git a/sdk/objc/components/audio/RTCAudioSession.h b/sdk/objc/components/audio/RTCAudioSession.h
+index 00a825f..96823ea 100644
+--- a/sdk/objc/components/audio/RTCAudioSession.h
++++ b/sdk/objc/components/audio/RTCAudioSession.h
+@@ -209,6 +209,21 @@ RTC_OBJC_EXPORT
+  */
+ @property(nonatomic) BOOL ignoresPreferredAttributeConfigurationErrors;
+ 
++/**
++ When YES, the voice-processing I/O unit sets
++ kAUVoiceIOProperty_OtherAudioDuckingConfiguration from
++ otherAudioDuckingLevel and advancedOtherAudioDuckingEnabled each time it is
++ initialized (iOS 17+, macOS 14+). When NO, the default, the property is left
++ at the system default. Changes take effect at the next initialization of the
++ audio unit.
++ */
++@property(atomic) BOOL overridesOtherAudioDucking;
++/** An AUVoiceIOOtherAudioDuckingLevel value. The default is 0
++ (kAUVoiceIOOtherAudioDuckingLevelDefault). */
++@property(atomic) NSUInteger otherAudioDuckingLevel;
++/** The mEnableAdvancedDucking field. The default is NO. */
++@property(atomic) BOOL advancedOtherAudioDuckingEnabled;
++
+ /** Default constructor. */
+ + (instancetype)sharedInstance;
+ - (instancetype)init NS_UNAVAILABLE;
+diff --git a/sdk/objc/components/audio/RTCAudioSession.mm b/sdk/objc/components/audio/RTCAudioSession.mm
+index 7435d28..808b824 100644
+--- a/sdk/objc/components/audio/RTCAudioSession.mm
++++ b/sdk/objc/components/audio/RTCAudioSession.mm
+@@ -58,6 +58,10 @@ constinit thread_local bool mutex_locked = false;
+ @synthesize delegates = _delegates;
+ @synthesize ignoresPreferredAttributeConfigurationErrors =
+     _ignoresPreferredAttributeConfigurationErrors;
++@synthesize overridesOtherAudioDucking = _overridesOtherAudioDucking;
++@synthesize otherAudioDuckingLevel = _otherAudioDuckingLevel;
++@synthesize advancedOtherAudioDuckingEnabled =
++    _advancedOtherAudioDuckingEnabled;
+ 
+ + (instancetype)sharedInstance {
+   static dispatch_once_t onceToken;
+diff --git a/sdk/objc/native/src/audio/voice_processing_audio_unit.mm b/sdk/objc/native/src/audio/voice_processing_audio_unit.mm
+index 066f3b1..8308fab 100644
+--- a/sdk/objc/native/src/audio/voice_processing_audio_unit.mm
++++ b/sdk/objc/native/src/audio/voice_processing_audio_unit.mm
+@@ -14,6 +14,7 @@
+ #include "system_wrappers/include/metrics.h"
+ 
+ #import "base/RTCLogging.h"
++#import "sdk/objc/components/audio/RTCAudioSession.h"
+ #import "sdk/objc/components/audio/RTCAudioSessionConfiguration.h"
+ 
+ #if !defined(NDEBUG)
+@@ -299,6 +300,34 @@ bool VoiceProcessingAudioUnit::Initialize(Float64 sample_rate) {
+     }
+   }
+ 
++  RTC_OBJC_TYPE(RTCAudioSession)* session =
++      [RTC_OBJC_TYPE(RTCAudioSession) sharedInstance];
++  if (session.overridesOtherAudioDucking) {
++    if (@available(iOS 17, macOS 14, *)) {
++      AUVoiceIOOtherAudioDuckingConfiguration ducking_config = {};
++      ducking_config.mEnableAdvancedDucking =
++          session.advancedOtherAudioDuckingEnabled ? true : false;
++      ducking_config.mDuckingLevel =
++          static_cast<AUVoiceIOOtherAudioDuckingLevel>(
++              session.otherAudioDuckingLevel);
++      result = AudioUnitSetProperty(
++          vpio_unit_,
++          kAUVoiceIOProperty_OtherAudioDuckingConfiguration,
++          kAudioUnitScope_Global,
++          0,
++          &ducking_config,
++          sizeof(ducking_config));
++      if (result == noErr) {
++        RTCLog(@"Set other audio ducking: level=%lu advanced=%d.",
++               (unsigned long)session.otherAudioDuckingLevel,
++               session.advancedOtherAudioDuckingEnabled ? 1 : 0);
++      } else {
++        RTCLogError(@"Failed to set other audio ducking. Error=%ld.",
++                    (long)result);
++      }
++    }
++  }
++
+   if (bypass_voice_processing_) {
+     // Attempt to disable builtin voice processing.
+     UInt32 toggle = 1;

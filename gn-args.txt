@@ -1,0 +1,35 @@
+# GN args shared by both slices, one per line; '#' starts a comment.
+# build.sh adds target_os, target_cpu, target_environment and ios_deployment_target,
+# and use_siso=false when BUILD_TOOL=ninja.
+
+# Release build with Chromium's default optimisation (speed, not optimize_for_size).
+is_debug=false
+is_component_build=false
+dcheck_always_on=false
+use_thin_lto=false
+# Line tables and function names, so an app's dSYM can symbolicate libwebrtc frames.
+symbol_level=1
+enable_dsyms=false
+treat_warnings_as_errors=false
+ios_enable_code_signing=false
+
+# Static library for an ordinary Xcode project: Apple's libc++, C++ symbols visible, RTTI on.
+rtc_enable_symbol_export=true
+rtc_enable_objc_symbol_export=true
+use_custom_libcxx=false
+use_clang_modules=false
+clang_use_chrome_plugins=false
+use_rtti=true
+
+# Codecs: VideoToolbox H.264 stays (rtc_use_h264 only controls OpenH264/FFmpeg).
+# No H.265 RTP support, no VP9. AV1 stays at upstream defaults: the simulcast
+# patch lists AV1 in the default encoder factory unconditionally.
+rtc_use_h264=false
+rtc_use_h265=false
+rtc_libvpx_build_vp9=false
+
+# No tests, examples or tools.
+rtc_include_tests=false
+rtc_build_examples=false
+rtc_build_tools=false
+libyuv_include_tests=false

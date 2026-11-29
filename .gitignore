@@ -1,0 +1,5 @@
+# build.sh work and output directories
+/work/
+/dist/
+.DS_Store
+__pycache__/
