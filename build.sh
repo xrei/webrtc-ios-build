@@ -403,12 +403,25 @@ phase_merge() {
   # library built in-tree (//build/rust/std), minus the crates Chromium never links into C++.
   local triple std rlib n=0 d names
   triple=$(rust_triple "$env")
-  std=$out/local_rustc_sysroot/lib/rustlib/$triple/lib
-  [ -d "$std" ] || die "no Rust standard library in $std"
+  # The standard library is built in-tree into local_rustc_sysroot, or is the toolchain's prebuilt one.
+  std=
+  for d in "$out/local_rustc_sysroot/lib/rustlib/$triple/lib" "$SRC/third_party/rust-toolchain/lib/rustlib/$triple/lib"; do
+    if [ -n "$(find "$d" -maxdepth 1 -name 'libcore*.rlib' 2>/dev/null | head -n 1)" ]; then
+      std=$d
+      break
+    fi
+  done
+  if [ -z "$std" ]; then
+    ls -la "$out/local_rustc_sysroot/lib/rustlib/$triple/lib" "$SRC/third_party/rust-toolchain/lib/rustlib" 2>&1 | head -n 60 >&2
+    find "$out" "$SRC/third_party/rust-toolchain" -name 'libcore*' 2>/dev/null | head -n 20 >&2
+    die "no Rust standard library (libcore*.rlib) for $triple"
+  fi
+  echo "Rust standard library: $std"
   {
     find "$out/obj" -name '*.rlib' -type f
-    find "$std" -maxdepth 1 -name '*.rlib' -type f |
-      grep -v -E '/lib(profiler_builtins|rustc_std_workspace_(alloc|core|std)|getopts|test|proc_macro|sysroot)(-[^/]*)?\.rlib$' || true
+    # panic=abort: panic_unwind is never linked.
+    find "$std" -maxdepth 1 -name '*.rlib' \( -type f -o -type l \) |
+      grep -v -E '/lib(profiler_builtins|rustc_std_workspace_(alloc|core|std)|getopts|test|proc_macro|sysroot|panic_unwind)(-[^/]*)?\.rlib$' || true
   } | LC_ALL=C sort > "$tmp/rlibs.list"
   for d in core alloc std compiler_builtins panic_abort; do
     grep -qE "^$std/lib$d(-[^/]*)?\.rlib$" "$tmp/rlibs.list" || die "no lib$d.rlib in $std"
