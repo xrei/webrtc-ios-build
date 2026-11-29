@@ -417,7 +417,7 @@ phase_merge() {
     die "no Rust standard library (libcore*.rlib) for $triple"
   fi
   echo "Rust standard library: $std"
-  # Crate files carry a hash suffix (lib<crate>_<hash>.rlib in-tree, lib<crate>-<hash>.rlib prebuilt).
+  # Crate file names: lib<crate>_<crate>.rlib in-tree (Chromium's std rules), lib<crate>-<hash>.rlib prebuilt.
   (cd "$std" && ls -1 -- *.rlib | tr '\n' ' '); echo
   {
     find "$out/obj" -name '*.rlib' -type f
@@ -426,7 +426,7 @@ phase_merge() {
       grep -v -E '/lib(profiler_builtins|rustc_std_workspace_(alloc|core|std)|getopts|test|proc_macro|sysroot|panic_unwind)([-_][^/]*)?\.rlib$' || true
   } | LC_ALL=C sort > "$tmp/rlibs.list"
   for d in core alloc std compiler_builtins panic_abort; do
-    grep -qE "^$std/lib$d([-_][0-9a-f]+)?\.rlib$" "$tmp/rlibs.list" || die "no lib$d.rlib in $std"
+    grep -qE "^$std/lib$d(_$d)?([-_][0-9a-f]+)?\.rlib$" "$tmp/rlibs.list" || die "no lib$d.rlib in $std"
   done
   : > "$tmp/rust.list"
   while read -r rlib; do
@@ -493,7 +493,7 @@ phase_merge() {
   [ "$minos" = "$IOS_DEPLOYMENT_TARGET" ] || die "objects have minos $minos, not $IOS_DEPLOYMENT_TARGET"
   echo "platform $platform, minos $minos"
   # rustc stamps its target's default minos, which may be lower than ours but never higher.
-  first=$(grep -m 1 -E '/[0-9]+-libcore([-_][0-9a-f]+)?/' "$tmp/rust.list") || die "no objects from libcore.rlib"
+  first=$(grep -m 1 -E '/[0-9]+-libcore(_core)?([-_][0-9a-f]+)?/' "$tmp/rust.list") || die "no objects from libcore.rlib"
   build=$(build_version "$first")
   platform=${build% *}
   minos=${build#* }
