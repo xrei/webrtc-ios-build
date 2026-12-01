@@ -30,6 +30,10 @@ REVISION=${REVISION:-}
 SHARED_PHASES="tools depot_tools sync patch"
 ENV_PHASES="gn build merge headers licenses smoke package"
 
+# The defines README.md gives consumers (GCC_PREPROCESSOR_DEFINITIONS). The library must
+# be compiled with each of them; the smoke phase uses exactly these, then all of defines.txt.
+CONSUMER_DEFINES="WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG RTC_ENABLE_H265"
+
 die() { echo "error: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
 
@@ -157,9 +161,49 @@ build_version() {
   xcrun otool -l "$1" | awk '/LC_BUILD_VERSION/ {f=1} f && /platform/ {p=$2} f && /minos/ {print p, $2; exit}'
 }
 
+# Checks the library's symbols for the H.265 code, its users and patch 0004. $1 has
+# "defined: <symbol>" and, for undefined ones, "<object>: <symbol>" lines; each line below
+# is the start of one that must be there. A bare "H265" also matches a build without it.
+# The video_stream_encoder.o line: VideoStreamEncoder's QpParser has the H.265 parsers.
+check_symbols() {
+  local want missing=
+  while read -r want; do
+    grep -q "^$want" "$1" || missing="$missing  $want"$'\n'
+  done <<'EOF_SYMBOLS'
+defined: __ZN6webrtc17RtpPacketizerH26510NextPacketE
+defined: __ZN6webrtc24VideoRtpDepacketizerH2655ParseE
+defined: __ZN6webrtc19H265BitstreamParser14ParseBitstreamE
+defined: __ZN6webrtc4H26515FindNaluIndicesE
+defined: __ZN6webrtc8QpParser12H265QpParser5ParseE
+defined: __ZN6webrtc21GetSupportedH265LevelE
+defined: __ZN6webrtc31ParseSdpForH265ProfileTierLevelE
+defined: __ZN6webrtc37H265GenerateProfileTierLevelForAnswerE
+rtp_format.o: __ZN6webrtc17RtpPacketizerH265C
+create_video_rtp_depacketizer.o: __ZTVN6webrtc24VideoRtpDepacketizerH265E
+h26x_packet_buffer.o: __ZN6webrtc4H26515FindNaluIndicesE
+codec_vendor.o: __ZN6webrtc37H265GenerateProfileTierLevelForAnswerE
+video_stream_encoder.o: __ZN6webrtc19H265BitstreamParserC
+defined: __ZN6webrtc16H26xPacketBuffer13InsertPaddingEx
+EOF_SYMBOLS
+  if [ -n "$missing" ]; then
+    printf 'missing:\n%sfound:\n' "$missing" >&2
+    grep -E '^(defined: __Z(N|NK|TVN)6webrtc[^ ]*(H265|H26xPacketBuffer13InsertPadding)|(rtp_format|create_video_rtp_depacketizer|h26x_packet_buffer|codec_vendor|video_stream_encoder|rtp_video_stream_receiver2)\.o: .*(H265|InsertPadding))' "$1" >&2 || true
+    die "libwebrtc.a lacks H.265 code (rtc_use_h265=true) or patch 0004"
+  fi
+}
+
 # ---- shared phases ---------------------------------------------------------------
 
 phase_tools() {
+  # These need no checkout, so they run before the long sync.
+  grep -qx 'rtc_use_h265=true' <<< "$(common_gn_args)" || die "gn-args.txt has no rtc_use_h265=true"
+  grep -qxF "GCC_PREPROCESSOR_DEFINITIONS = $CONSUMER_DEFINES" "$ROOT/README.md" ||
+    die "README.md's GCC_PREPROCESSOR_DEFINITIONS are not CONSUMER_DEFINES ($CONSUMER_DEFINES)"
+  local entry
+  while read -r entry; do
+    case "$entry" in ''|'#'*) continue ;; esac
+    [ -f "$ROOT/patches/$entry" ] || die "patches/series names a missing file: $entry"
+  done < "$ROOT/patches/series"
   local t
   for t in git curl python3 shasum zip xcrun xcodebuild sw_vers; do
     command -v "$t" >/dev/null || die "missing tool: $t"
@@ -316,12 +360,28 @@ phase_gn() {
   } > "$out/args.gn"
   (cd "$SRC" && gn gen "$out")
   # Every arg must be one GN knows: a typo or a renamed arg would silently not apply.
-  local known name missing=
-  known=$(cd "$SRC" && gn args "$out" --list --short | sed -e 's/ =.*$//')
+  local args known name missing=
+  args=$(cd "$SRC" && gn args "$out" --list --short)
+  known=$(sed -e 's/ =.*$//' <<< "$args")
   for name in $(grep -v '^#' "$out/args.gn" | sed -e 's/=.*$//'); do
     grep -qx "$name" <<< "$known" || missing="$missing $name"
   done
   [ -z "$missing" ] || die "GN does not know these args:$missing (fix gn-args.txt)"
+  # GN's own value ("name = value" lines), before the long build.
+  grep -qx 'rtc_use_h265 = true' <<< "$args" ||
+    die "GN reports $(grep '^rtc_use_h265 ' <<< "$args" || echo 'no rtc_use_h265'), not rtc_use_h265 = true"
+  # The defines the SDK is compiled with; the smoke phase ships them as defines.txt.
+  local defines=$STATE/defines-$env.txt
+  rm -f "$defines"
+  (cd "$SRC" && gn desc "$out" //sdk:peerconnectionfactory_base_objc defines) > "$defines.tmp" || {
+    cat "$defines.tmp" >&2
+    die "gn desc failed"
+  }
+  for name in $CONSUMER_DEFINES; do
+    grep -qxF "$name" "$defines.tmp" || missing="$missing $name"
+  done
+  [ -z "$missing" ] || die "the SDK is compiled without these consumer defines:$missing"
+  mv "$defines.tmp" "$defines"
 }
 
 phase_build() {
@@ -391,10 +451,15 @@ phase_merge() {
     echo "$dups" | head -n 50 >&2
     die "libwebrtc.a defines $(echo "$dups" | wc -l | tr -d ' ') symbol(s) more than once"
   fi
-  # Chromium's own libc++ would clash with the app's.
-  if xcrun nm -j "$lib" | grep -q '__Cr'; then
+  # Chromium's own libc++ would clash with the app's. No pipe into grep -q: when it finds
+  # a match, nm can die of SIGPIPE, and with pipefail that counts as no match.
+  xcrun nm -j "$lib" > "$tmp/names.txt"
+  if grep -q '__Cr' "$tmp/names.txt"; then
     die "libwebrtc.a has Chromium libc++ (__Cr) symbols"
   fi
+  awk '/ external / {print "defined: " $NF}' "$tmp/nm.txt" > "$tmp/symbols.txt"
+  xcrun nm -A -u "$lib" | sed 's/^.*libwebrtc\.a://' >> "$tmp/symbols.txt"
+  check_symbols "$tmp/symbols.txt"
   # A debug map or source path with an absolute path would leak the build machine's paths.
   local stabs
   stabs=$(xcrun nm -ap "$lib" | awk '($0 ~ / (OSO|SO|SOL) /) && $NF ~ /^\// {print $NF}' | head -n 5)
@@ -504,8 +569,8 @@ phase_smoke() {
   [ -d "$inc" ] || die "no include/: run the headers phase"
   [ -s "$stage/frameworks.txt" ] || die "no frameworks.txt: run the merge phase"
 
-  (cd "$SRC" && gn desc "$out" //sdk:peerconnectionfactory_base_objc defines) > "$stage/defines.txt"
-  [ -s "$stage/defines.txt" ] || die "gn desc gave no defines"
+  [ -s "$STATE/defines-$env.txt" ] || die "no defines: run the gn phase"
+  cp "$STATE/defines-$env.txt" "$stage/defines.txt"
   cxx_std=$(cd "$SRC" && gn desc "$out" //sdk:peerconnectionfactory_base_objc cflags_cc |
     grep -E '^-std=' | tail -n 1 || true)
   [ -n "$cxx_std" ] || die "gn desc gave no -std= for the SDK"
@@ -513,10 +578,7 @@ phase_smoke() {
 
   target="$TARGET_CPU-apple-ios$IOS_DEPLOYMENT_TARGET"
   [ "$env" = device ] || target="$target-simulator"
-  local defs=() links=() d
-  while read -r d; do
-    if [ -n "$d" ]; then defs+=("-D$d"); fi
-  done < "$stage/defines.txt"
+  local list defs=() links=() d
   # shellcheck disable=SC2207 # one flag per word
   links=($(cat "$stage/frameworks.txt"))
 
@@ -525,17 +587,49 @@ phase_smoke() {
   cat > "$tmp/smoke.mm" <<'EOF_SMOKE'
 #import <Foundation/Foundation.h>
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "absl/strings/string_view.h"
 #include "api/frame_transformer_interface.h"
 #include "api/peer_connection_interface.h"
+#include "api/rtp_parameters.h"
+#include "api/video/resolution.h"
+#include "api/video/video_codec_type.h"
+#include "api/video_codecs/h265_profile_tier_level.h"
+#include "common_video/h265/h265_bitstream_parser.h"
+#include "common_video/h265/h265_common.h"
+#include "media/base/sdp_video_format_utils.h"
+#include "modules/video_coding/utility/qp_parser.h"
 #include <openssl/aead.h>
 #import "sdk/objc/api/peerconnection/RTCPeerConnectionFactory+Native.h"
 #import "sdk/objc/api/peerconnection/RTCPeerConnectionFactory.h"
 #import "sdk/objc/api/peerconnection/RTCRtpSender+Private.h"
 #import "sdk/objc/components/video_codec/RTCDefaultVideoEncoderFactory.h"
 #include "sdk/objc/native/api/video_encoder_factory.h"
+
+#ifndef RTC_ENABLE_H265
+#error "RTC_ENABLE_H265 is not defined"
+#endif
+
+// The H.265 parsers, the SDP helpers, and QpParser, whose layout RTC_ENABLE_H265 changes.
+static bool UseH265() {
+  static const uint8_t kVps[] = {0, 0, 0, 1, 0x40, 0x01};
+  const std::vector<webrtc::H265::NaluIndex> nalus = webrtc::H265::FindNaluIndices(kVps);
+  webrtc::H265BitstreamParser parser;
+  parser.ParseBitstream(kVps);
+  webrtc::QpParser qp_parser;
+  webrtc::CodecParameterMap params;
+  webrtc::CodecParameterMap answer;
+  params["level-id"] = "120";
+  webrtc::H265GenerateProfileTierLevelForAnswer(params, params, &answer);
+  return nalus.size() == 1 && webrtc::H265::ParseNaluType(kVps[4]) == webrtc::H265::kVps &&
+         !parser.GetLastSliceQp().has_value() &&
+         !qp_parser.Parse(webrtc::kVideoCodecH265, 0, kVps, sizeof(kVps)).has_value() &&
+         webrtc::ParseSdpForH265ProfileTierLevel(answer).has_value() &&
+         webrtc::GetSupportedH265Level(webrtc::Resolution{1280, 720}, 30.0f).has_value();
+}
 
 int main() {
   @autoreleasepool {
@@ -545,20 +639,31 @@ int main() {
         [[RTC_OBJC_TYPE(RTCDefaultVideoEncoderFactory) alloc] init]);
     absl::string_view name = "smoke";
     const EVP_AEAD *aead = EVP_aead_aes_128_gcm();
-    return factory != nil && encoders != nullptr && !name.empty() && aead != nullptr ? 0 : 1;
+    return factory != nil && encoders != nullptr && !name.empty() && aead != nullptr && UseH265()
+               ? 0
+               : 1;
   }
 }
 EOF_SMOKE
-  xcrun --sdk "$sdk" clang++ -target "$target" "$cxx_std" -stdlib=libc++ -fobjc-arc \
-    "${defs[@]}" \
-    -I "$inc" -I "$inc/sdk/objc" -I "$inc/sdk/objc/base" \
-    -I "$inc/third_party/abseil-cpp" -I "$inc/third_party/boringssl/src/include" \
-    -I "$inc/third_party/libyuv/include" \
-    "$tmp/smoke.mm" -L "$stage/lib" -lwebrtc -Wl,-ObjC "${links[@]}" -o "$tmp/smoke"
-  if xcrun nm -j "$tmp/smoke" | grep -q '__Cr'; then
-    die "the smoke binary has Chromium libc++ (__Cr) symbols"
-  fi
-  echo "smoke: compiled and linked for $target ($cxx_std)"
+  # shellcheck disable=SC2086 # one define per word
+  printf '%s\n' $CONSUMER_DEFINES > "$tmp/consumer-defines.txt"
+  for list in "$tmp/consumer-defines.txt" "$stage/defines.txt"; do
+    defs=()
+    while read -r d; do
+      if [ -n "$d" ]; then defs+=("-D$d"); fi
+    done < "$list"
+    xcrun --sdk "$sdk" clang++ -target "$target" "$cxx_std" -stdlib=libc++ -fobjc-arc \
+      "${defs[@]}" \
+      -I "$inc" -I "$inc/sdk/objc" -I "$inc/sdk/objc/base" \
+      -I "$inc/third_party/abseil-cpp" -I "$inc/third_party/boringssl/src/include" \
+      -I "$inc/third_party/libyuv/include" \
+      "$tmp/smoke.mm" -L "$stage/lib" -lwebrtc -Wl,-ObjC "${links[@]}" -o "$tmp/smoke"
+    xcrun nm -j "$tmp/smoke" > "$tmp/smoke-names.txt"
+    if grep -q '__Cr' "$tmp/smoke-names.txt"; then
+      die "the smoke binary has Chromium libc++ (__Cr) symbols"
+    fi
+    echo "smoke: compiled and linked for $target ($cxx_std) with ${list##*/}"
+  done
   rm -rf "$tmp"
 }
 

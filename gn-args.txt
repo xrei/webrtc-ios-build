@@ -22,10 +22,12 @@ clang_use_chrome_plugins=false
 use_rtti=true
 
 # Codecs: VideoToolbox H.264 stays (rtc_use_h264 only controls OpenH264/FFmpeg).
-# No H.265 RTP support, no VP9. AV1 stays at upstream defaults: the simulcast
-# patch lists AV1 in the default encoder factory unconditionally.
+# H.265: RTP, SDP and bitstream parsing, but no encoder or decoder (upstream has none for
+# iOS). It must be set: the default, proprietary_codecs, is false here.
+# No VP9. AV1 stays at upstream defaults: the simulcast patch lists AV1 in the default
+# encoder factory unconditionally.
 rtc_use_h264=false
-rtc_use_h265=false
+rtc_use_h265=true
 rtc_libvpx_build_vp9=false
 
 # No Rust: upstream does not link Rust into the static library yet (bugs.webrtc.org/430260876).

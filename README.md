@@ -3,7 +3,7 @@
 A static build of [libwebrtc](https://webrtc.googlesource.com/src) for iOS: one
 `libwebrtc.a` with the C++ API and the Objective-C SDK, plus every header needed to
 compile against it, for arm64 devices and the arm64 simulator. Built by GitHub Actions
-from a pinned upstream release branch with three small patches.
+from a pinned upstream release branch with four small patches.
 
 - Upstream: `refs/branch-heads/8127` (M158) at `fb1c41a93d92d4188f068f437d80ef2c4b50c3a9`
   ([VERSION](VERSION)).
@@ -19,7 +19,7 @@ Each release has `webrtc-ios-device-arm64.zip`, `webrtc-ios-simulator-arm64.zip`
 |---|---|
 | `lib/libwebrtc.a` | the `//:webrtc` target and the Objective-C SDK (`RTCPeerConnectionFactory` and the rest, as ordinary archive members with their debug info; link with `-ObjC` so the SDK's categories load). C++ symbols are visible (`rtc_enable_symbol_export=true`), built against Apple's libc++ (`use_custom_libcxx=false`). No Rust: built with `rtc_rust=false`, since upstream does not link Rust into the static library yet ([bugs.webrtc.org/430260876](https://bugs.webrtc.org/430260876)); the corruption-detection RTP header extension, the only Rust in the library, uses its C++ implementation |
 | `include/` | the headers of `api/`, `pc/`, `rtc_base/`, `modules/`, `media/`, `call/`, `p2p/`, `sdk/objc/` (with the `+Private.h` and native headers) and the rest of libwebrtc, `third_party/abseil-cpp`, `third_party/boringssl/src/include`, `third_party/libyuv/include` and the other third-party headers they include, and the generated headers |
-| `defines.txt` | the preprocessor defines the library was compiled with |
+| `defines.txt` | the preprocessor defines the SDK target was compiled with, `RTC_ENABLE_H265` among them |
 | `frameworks.txt` | the linker flags for the system frameworks and libraries the SDK links (`-framework …`, `-l…`), read from the linked SDK binary |
 | `args.gn` | the exact GN args |
 | `manifest.json` | upstream branch and commit, patches with sha256, GN args, Xcode, SDK and macOS of the builder, deployment target, sha256 of `libwebrtc.a` |
@@ -45,12 +45,22 @@ HEADER_SEARCH_PATHS = $(WEBRTC_INC) $(WEBRTC_INC)/sdk/objc $(WEBRTC_INC)/sdk/obj
 OTHER_LDFLAGS       = -lwebrtc -ObjC
 CLANG_CXX_LANGUAGE_STANDARD = c++20   (the library's standard: manifest.json consumer.cxxStandard)
 CLANG_CXX_LIBRARY   = libc++
-GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG
+CLANG_ENABLE_OBJC_ARC = YES
+GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG RTC_ENABLE_H265
 ```
 
-- Take the defines from `defines.txt` (at least `WEBRTC_POSIX`, `WEBRTC_MAC`, `WEBRTC_IOS`).
-  Define `NDEBUG` in every file that includes the C++ headers, Debug builds too: the library
-  is a release build, and some classes change layout with `RTC_DCHECK_IS_ON`.
+- Use all of `defines.txt` in every file that includes the C++ headers, Debug builds too,
+  except the toolchain's own entries (`CR_*`, `_FORTIFY_SOURCE`, `__STDC_*`,
+  `__ARM_NEON__`, `NS_BLOCK_ASSERTIONS`, `WEBRTC_LIBRARY_IMPL`). The five above are the
+  least the public API needs; never leave them out. A mismatch can link and then corrupt
+  memory:
+  - `NDEBUG`: the library is a release build, and some classes change layout with
+    `RTC_DCHECK_IS_ON`.
+  - `RTC_ENABLE_H265`: it changes the layout of `webrtc::QpParser` and of
+    `webrtc::VideoStreamEncoder`, which has one as a member, and declares
+    `webrtc::H265GenerateProfileTierLevelForAnswer`.
+
+  Some internal headers, such as the audio processing ones, change with other entries.
 - Include the C++ headers only from Objective-C++ (`.mm`) or C++ files. Swift reaches the
   library through your own Objective-C wrappers or the public `RTC*.h` headers.
 - `-ObjC` is required at link time: it loads the SDK's Objective-C categories, which export no symbols. Given to
@@ -58,8 +68,9 @@ GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG
 - Add the flags in `frameworks.txt` to `OTHER_LDFLAGS` (system frameworks such as
   AVFoundation, AudioToolbox, VideoToolbox, Metal and Network, and system libraries).
   libc++ comes with `CLANG_CXX_LIBRARY`.
-- Each build compiles and links one Objective-C++ file against the zip's `include/` and
-  `lib/` with exactly these settings before it is packaged.
+- Each build compiles and links one Objective-C++ file, which also uses the H.265 parsers
+  and SDP helpers, against the zip's `include/` and `lib/` before it is packaged. It uses
+  exactly these settings, then the same ones with all of `defines.txt` as the defines.
 
 To keep one setting for both slices, wrap them in an XCFramework:
 
@@ -90,7 +101,9 @@ Phases: `tools`, `depot_tools` (pinned commit, no self-update), `sync` (the pinn
 without history and its DEPS for `target_os = ["ios"]`), `patch` (each patch checked with
 `git apply --check` first), then per slice `gn`, `build` (Siso, or `BUILD_TOOL=ninja`;
 `JOBS=` bounds the jobs), `merge`, `headers`, `licenses`, `smoke` (a consumer compile
-and link against the staged files), `package`. Each finished phase
+and link against the staged files), `package`. H.265 is checked in `tools`
+(`gn-args.txt`), `gn` (GN's own value and the SDK's defines, before compiling), `merge`
+(the symbols in `libwebrtc.a`) and `smoke`. Each finished phase
 is stamped, so a rerun resumes where it stopped. `FREE_DISK=1` deletes objects once they
 are in `libwebrtc.a` and the out dir once the zip is written. Output goes to `dist/`, work
 files to `work/`.
@@ -116,17 +129,31 @@ Applied in the order of [patches/series](patches/series):
    `otherAudioDuckingLevel` and `advancedOtherAudioDuckingEnabled`, applied as
    `kAUVoiceIOProperty_OtherAudioDuckingConfiguration` when the voice-processing unit
    initializes. Off by default.
+4. **h26x-padding-sequence-number** — `H26xPacketBuffer::InsertPadding` takes the unwrapped
+   RTP sequence number instead of its low 16 bits. Without it, once the 16-bit number has
+   wrapped, RTP padding on the media SSRC stops received H.265 until the next key frame.
+   VP8 doesn't use this buffer, and H.264 uses it only with the field trial
+   `WebRTC-Video-H26xPacketBuffer`.
 
 The C++ API and the SDK's `+Private.h` headers are shipped, so no patch is needed to
 reach native objects.
 
-GN args: [gn-args.txt](gn-args.txt). VideoToolbox H.264 is in; OpenH264, H.265, VP9,
-Rust, tests, examples and tools are out.
+GN args: [gn-args.txt](gn-args.txt). VideoToolbox H.264 is in; OpenH264, VP9, Rust,
+tests, examples and tools are out.
+
+H.265 (`rtc_use_h265=true`) is in for RTP (packetizing, depacketizing and frame assembly),
+bitstream parsing and SDP. The library has no H.265 encoder or decoder, and the default
+factories don't list H.265: provide both through your own `webrtc::VideoEncoderFactory`
+and `webrtc::VideoDecoderFactory`. The encoder must set `CodecSpecificInfo::codecType` to
+`webrtc::kVideoCodecH265`; upstream's native wrapper reports an Objective-C H.265 encoder
+as `kVideoCodecGeneric`. Frames are Annex B, and each key frame must include its VPS, SPS
+and PPS. A format with no parameters means Main profile, Main tier, level 3.1: list the
+level you support.
 
 ## Licenses
 
 libwebrtc is under the BSD 3-Clause license with an additional patent grant; the
 third-party libraries it links have their own licenses, all listed in each zip's
 `LICENSE.md`. Patch 1 is under the Apache License 2.0 (its `LICENSE` and `NOTICE` ship
-in `licenses/`). The build scripts, the workflow and patches 2 and 3 are under the BSD
+in `licenses/`). The build scripts, the workflow and patches 2, 3 and 4 are under the BSD
 3-Clause license in [LICENSE](LICENSE), also shipped in each zip's `licenses/`.

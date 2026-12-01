@@ -1,3 +1,4 @@
 0001-ios-simulcast.source
 0002-require-frame-transformer.patch
 0003-voice-processing-ducking.patch
+0004-h26x-padding-sequence-number.patch

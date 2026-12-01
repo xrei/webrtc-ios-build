@@ -1,0 +1,54 @@
+0004-h26x-padding-sequence-number
+
+Purpose: handle RTP padding on the media SSRC of received H.265 after the 16-bit
+sequence number wraps.
+RtpVideoStreamReceiver2::NotifyReceiverOfEmptyPacket passed the 16-bit sequence
+number to H26xPacketBuffer::InsertPadding, which compares it with the unwrapped
+64-bit numbers of the media packets. Once the 16-bit number had wrapped, such a
+padding packet no longer joined the media packets around it, and no frame was
+assembled until one with a VPS. InsertPadding now takes the unwrapped number, as
+PacketBuffer::InsertPadding already does. Only streams that use H26xPacketBuffer are
+affected: H.265, and H.264 only with the field trial WebRTC-Video-H26xPacketBuffer.
+Origin: written for this build.
+License: BSD 3-Clause, see LICENSE of webrtc-ios-build (shipped as
+licenses/webrtc-ios-build-LICENSE).
+
+diff --git a/modules/video_coding/h26x_packet_buffer.cc b/modules/video_coding/h26x_packet_buffer.cc
+index a04f2f6..5fc105d 100644
+--- a/modules/video_coding/h26x_packet_buffer.cc
++++ b/modules/video_coding/h26x_packet_buffer.cc
+@@ -108,7 +108,7 @@
+ }
+ 
+ H26xPacketBuffer::InsertResult H26xPacketBuffer::InsertPadding(
+-    uint16_t unwrapped_seq_num) {
++    int64_t unwrapped_seq_num) {
+   int64_t* last_continuous_unwrapped_seq_num =
+       GetContinuousSequence(last_continuous_in_sequence_, unwrapped_seq_num);
+   if (last_continuous_unwrapped_seq_num == nullptr) {
+diff --git a/modules/video_coding/h26x_packet_buffer.h b/modules/video_coding/h26x_packet_buffer.h
+index 44a025c..f1b95e9 100644
+--- a/modules/video_coding/h26x_packet_buffer.h
++++ b/modules/video_coding/h26x_packet_buffer.h
+@@ -35,7 +35,7 @@
+   explicit H26xPacketBuffer(bool h264_idr_only_keyframes_allowed);
+ 
+   [[nodiscard]] InsertResult InsertPacket(std::unique_ptr<Packet> packet);
+-  [[nodiscard]] InsertResult InsertPadding(uint16_t unwrapped_seq_num);
++  [[nodiscard]] InsertResult InsertPadding(int64_t unwrapped_seq_num);
+ 
+   // Out of band supplied codec parameters for H.264.
+   void SetSpropParameterSets(const std::string& sprop_parameter_sets);
+diff --git a/video/rtp_video_stream_receiver2.cc b/video/rtp_video_stream_receiver2.cc
+index 30d6333..da375b0 100644
+--- a/video/rtp_video_stream_receiver2.cc
++++ b/video/rtp_video_stream_receiver2.cc
+@@ -1530,7 +1530,7 @@
+   OnCompleteFrames(reference_finder_->PaddingReceived(seq_num));
+ 
+   if (h26x_packet_buffer_ && UseH26xPacketBuffer(codec)) {
+-    OnInsertedPacket(h26x_packet_buffer_->InsertPadding(seq_num));
++    OnInsertedPacket(h26x_packet_buffer_->InsertPadding(seq_number));
+   } else {
+     OnInsertedPacket(packet_buffer_.InsertPadding(seq_number));
+   }
