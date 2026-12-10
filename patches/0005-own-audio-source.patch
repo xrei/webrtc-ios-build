@@ -1,0 +1,307 @@
+0005-own-audio-source
+
+Purpose: send an audio track whose source delivers its own audio, such as a
+second local audio track next to the microphone's, with that audio only.
+AudioTransportImpl hands the audio recorded by the AudioDeviceModule to every
+sending audio stream, so such a track would also carry the recording, and two
+threads could call AudioSendStream::SendAudioData at once, which
+RTC_CHECK_RUNS_SERIALIZED turns into a crash.
+A new virtual, AudioSourceInterface::delivers_own_audio() (default false),
+marks such a source. AudioRtpSender passes it through LocalAudioSinkAdapter
+(webrtc::AudioSource::delivers_own_audio()) to WebRtcAudioSendStream, which
+sets the new AudioSendStream::Config::own_audio_only. A stream with it set is
+not registered with AudioState: it gets no recorded audio, has no say in the
+capture sample rate and channel count, and does not start recording; its audio
+comes only from the track's sinks. The flag follows the last source set on the
+stream and is kept while the stream has none, so removing the track does not
+bring the recording back. A send stream takes the recorded audio as upstream
+until such a source is first set on it: attach the track before the sender
+starts sending. Such a stream is left out of AudioProcessing's mute state
+(set_output_will_be_muted), since it does not use the processed recording.
+The two feeds never overlap: the stream leaves AudioState on the worker thread
+(AudioTransportImpl swaps its senders under its capture lock) before
+AudioRtpSender calls AddSink on such a source, and it rejoins only after the
+track is replaced by one whose source does not deliver its own audio, after
+the old source's RemoveSink. The source must deliver 10 ms frames of 16-bit
+PCM, one call at a time, and stop calling a sink once RemoveSink returns.
+Default unchanged: for a source that returns false, nothing is reconfigured,
+AttachTrack adds the sink as before, and the stream joins and leaves AudioState
+as before. WebRtcVoiceSendChannel::SetSend still calls InitRecording; a source
+can skip it with AudioOptions::init_recording_on_send = false in options(), if
+the track is attached and enabled before the channel starts sending.
+Origin: written for this build.
+License: BSD 3-Clause, see LICENSE of webrtc-ios-build (shipped as
+licenses/webrtc-ios-build-LICENSE).
+
+diff --git a/api/media_stream_interface.h b/api/media_stream_interface.h
+index 31707ae..721c381 100644
+--- a/api/media_stream_interface.h
++++ b/api/media_stream_interface.h
+@@ -286,6 +286,18 @@ class RTC_EXPORT AudioSourceInterface : public MediaSourceInterface {
+   // (for some of the settings this approach is broken, e.g. setting
+   // audio network adaptation on the source is the wrong layer of abstraction).
+   virtual const AudioOptions options() const;
++
++  // Returns true if the source delivers all of its audio to its sinks
++  // (AddSink), in 10 ms frames of 16-bit PCM, one call at a time, and stops
++  // calling a sink once RemoveSink returns. An RtpSender sends the track of
++  // such a source with that audio only: its send stream takes no audio recorded
++  // by the AudioDeviceModule and does not start recording. The sender calls
++  // AddSink once its send stream has left the recorded audio; until such a
++  // source is first set on the send stream it takes the recorded audio, so
++  // attach the track before the sender starts sending. Called on the signaling
++  // thread; the value must not change. The default, false, keeps the recorded
++  // audio.
++  virtual bool delivers_own_audio() const { return false; }
+ };
+ 
+ // Interface of the audio processor used by the audio track to collect
+diff --git a/audio/audio_send_stream.cc b/audio/audio_send_stream.cc
+index 6b726c1..b1192d7 100644
+--- a/audio/audio_send_stream.cc
++++ b/audio/audio_send_stream.cc
+@@ -352,8 +352,24 @@ void AudioSendStream::ConfigureStream(
+     ReconfigureBitrateObserver(new_config);
+   }
+ 
++  const bool was_own_audio_only = config_.own_audio_only;
+   config_ = new_config;
+ 
++  // While sending, the stream is registered with AudioState exactly when it is
++  // not own_audio_only (see Start() and Stop()).
++  if (config_.own_audio_only != was_own_audio_only) {
++    RTC_LOG(LS_INFO) << "AudioSendStream own_audio_only: "
++                     << config_.own_audio_only << ", ssrc " << config_.rtp.ssrc;
++    if (sending_) {
++      if (config_.own_audio_only) {
++        audio_state()->RemoveSendingStream(this);
++      } else {
++        audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
++                                        encoder_num_channels_);
++      }
++    }
++  }
++
+   webrtc::InvokeSetParametersCallback(callback, webrtc::RTCError::OK());
+ }
+ 
+@@ -376,8 +392,10 @@ void AudioSendStream::Start() {
+   }
+   channel_send_->StartSend();
+   sending_ = true;
+-  audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
+-                                  encoder_num_channels_);
++  if (!config_.own_audio_only) {
++    audio_state()->AddSendingStream(this, encoder_sample_rate_hz_,
++                                    encoder_num_channels_);
++  }
+ }
+ 
+ void AudioSendStream::Stop() {
+@@ -389,7 +407,9 @@ void AudioSendStream::Stop() {
+   RemoveBitrateObserver();
+   channel_send_->StopSend();
+   sending_ = false;
+-  audio_state()->RemoveSendingStream(this);
++  if (!config_.own_audio_only) {
++    audio_state()->RemoveSendingStream(this);
++  }
+ }
+ 
+ void AudioSendStream::SendAudioData(std::unique_ptr<AudioFrame> audio_frame) {
+@@ -579,7 +599,9 @@ void AudioSendStream::StoreEncoderProperties(int sample_rate_hz,
+                                              size_t num_channels) {
+   encoder_sample_rate_hz_ = sample_rate_hz;
+   encoder_num_channels_ = num_channels;
+-  if (sending_) {
++  // Called from ConfigureStream() before config_ takes the new value, so this
++  // matches the current registration; ConfigureStream() handles a change.
++  if (sending_ && !config_.own_audio_only) {
+     // Update AudioState's information about the stream.
+     audio_state()->AddSendingStream(this, sample_rate_hz, num_channels);
+   }
+diff --git a/call/audio_send_stream.h b/call/audio_send_stream.h
+index 4dc52c5..e4a5b52 100644
+--- a/call/audio_send_stream.h
++++ b/call/audio_send_stream.h
+@@ -180,6 +180,13 @@ class AudioSendStream : public AudioSender {
+     // An optional frame transformer used by insertable streams to transform
+     // encoded frames.
+     scoped_refptr<webrtc::FrameTransformerInterface> frame_transformer;
++
++    // If true, the stream is not registered with AudioState: it gets no audio
++    // recorded by the AudioDeviceModule, has no say in the capture sample rate
++    // and channel count, and does not start recording. Its audio comes only
++    // from its owner's SendAudioData() calls, as for a source that delivers
++    // its own audio (AudioSourceInterface::delivers_own_audio()).
++    bool own_audio_only = false;
+   };
+ 
+   ~AudioSendStream() override = default;
+diff --git a/media/base/audio_source.h b/media/base/audio_source.h
+index 04a7d19..3fa0dd8 100644
+--- a/media/base/audio_source.h
++++ b/media/base/audio_source.h
+@@ -49,6 +49,11 @@ class AudioSource {
+   // to the source at a time.
+   virtual void SetSink(Sink* sink) = 0;
+ 
++  // Returns true if the audio to send comes only through Sink::OnData, never
++  // from the AudioDeviceModule's recording. See
++  // AudioSourceInterface::delivers_own_audio().
++  virtual bool delivers_own_audio() const { return false; }
++
+  protected:
+   virtual ~AudioSource() {}
+ };
+diff --git a/media/engine/webrtc_voice_engine.cc b/media/engine/webrtc_voice_engine.cc
+index c71faff..b9f8ee1 100644
+--- a/media/engine/webrtc_voice_engine.cc
++++ b/media/engine/webrtc_voice_engine.cc
+@@ -1022,6 +1022,11 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+     return muted_;
+   }
+ 
++  bool own_audio_only() const {
++    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++    return config_.own_audio_only;
++  }
++
+   AudioSendStream::Stats GetStats(bool has_remote_tracks) const {
+     RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+     RTC_DCHECK(stream_);
+@@ -1035,6 +1040,10 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+   void SetSource(AudioSource* source) {
+     RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+     RTC_DCHECK(source);
++    // Before this stream becomes the source's sink: a source with its own
++    // audio and the recorded audio must never both call SendAudioData. Also
++    // on a repeated call, which follows a track change.
++    SetOwnAudioOnly(source->delivers_own_audio());
+     if (source_) {
+       RTC_DCHECK(source_ == source);
+       return;
+@@ -1189,6 +1198,17 @@ class WebRtcVoiceSendChannel::WebRtcAudioSendStream : public AudioSource::Sink {
+   }
+ 
+  private:
++  // Kept when the source is cleared, so that a stream whose source delivered
++  // its own audio does not go back to the recorded audio without a track.
++  void SetOwnAudioOnly(bool own_audio_only) {
++    RTC_DCHECK_RUN_ON(&worker_thread_checker_);
++    if (config_.own_audio_only == own_audio_only) {
++      return;
++    }
++    config_.own_audio_only = own_audio_only;
++    ReconfigureAudioSendStream(nullptr);
++  }
++
+   void UpdateSendState() {
+     RTC_DCHECK_RUN_ON(&worker_thread_checker_);
+     RTC_DCHECK(stream_);
+@@ -1832,6 +1852,10 @@ bool WebRtcVoiceSendChannel::MuteStream(uint32_t ssrc, bool muted) {
+     return false;
+   }
+   it->second->SetMuted(muted);
++  // A stream with its own audio does not use the processed recording.
++  if (it->second->own_audio_only()) {
++    return true;
++  }
+ 
+   // TODO(solenberg):
+   // We set the AGC to mute state only when all the channels are muted.
+@@ -1840,7 +1864,8 @@ bool WebRtcVoiceSendChannel::MuteStream(uint32_t ssrc, bool muted) {
+   // is no good way to know which stream is mapping to the mic channel.
+   bool all_muted = muted;
+   for (const auto& kv : send_streams_) {
+-    all_muted = all_muted && kv.second->muted();
++    all_muted =
++        all_muted && (kv.second->muted() || kv.second->own_audio_only());
+   }
+   AudioProcessing* ap = engine()->apm();
+   if (ap) {
+diff --git a/pc/rtp_sender.cc b/pc/rtp_sender.cc
+index 50d7c7e..a4d1319 100644
+--- a/pc/rtp_sender.cc
++++ b/pc/rtp_sender.cc
+@@ -1428,13 +1428,22 @@ void AudioRtpSender::OnChanged() {
+ 
+ void AudioRtpSender::DetachTrack() {
+   RTC_DCHECK(track_);
+-  audio_track()->RemoveSink(sink_adapter_.get());
++  if (track_sink_added_) {
++    audio_track()->RemoveSink(sink_adapter_.get());
++    track_sink_added_ = false;
++  }
+ }
+ 
+ void AudioRtpSender::AttachTrack() {
+   RTC_DCHECK(track_);
+   cached_track_enabled_ = track_->enabled();
+-  audio_track()->AddSink(sink_adapter_.get());
++  AudioSourceInterface* source = audio_track()->GetSource();
++  sink_adapter_->set_delivers_own_audio(source && source->delivers_own_audio());
++  // A source with its own audio gets the sink in SetSend().
++  if (!sink_adapter_->delivers_own_audio()) {
++    audio_track()->AddSink(sink_adapter_.get());
++    track_sink_added_ = true;
++  }
+ }
+ 
+ void AudioRtpSender::AddTrackToStats() {
+@@ -1505,6 +1514,11 @@ void AudioRtpSender::SetSend() {
+   }
+   if (!success) {
+     RTC_LOG(LS_ERROR) << "SetAudioSend: ssrc is incorrect: " << ssrc_;
++  } else if (!track_sink_added_) {
++    // Only a source with its own audio gets here. Its send stream no longer
++    // takes the recorded audio, so the source may start delivering.
++    audio_track()->AddSink(sink_adapter_.get());
++    track_sink_added_ = true;
+   }
+ }
+ 
+diff --git a/pc/rtp_sender.h b/pc/rtp_sender.h
+index 4f12ef2..3335e39 100644
+--- a/pc/rtp_sender.h
++++ b/pc/rtp_sender.h
+@@ -18,6 +18,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <atomic>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -439,6 +440,12 @@ class LocalAudioSinkAdapter : public AudioTrackSinkInterface,
+   LocalAudioSinkAdapter();
+   ~LocalAudioSinkAdapter() override;
+ 
++  // Set from the attached track's AudioSourceInterface::delivers_own_audio().
++  void set_delivers_own_audio(bool value) { delivers_own_audio_ = value; }
++
++  // webrtc::AudioSource implementation.
++  bool delivers_own_audio() const override { return delivers_own_audio_; }
++
+  private:
+   // AudioSinkInterface implementation.
+   void OnData(const void* audio_data,
+@@ -469,6 +476,7 @@ class LocalAudioSinkAdapter : public AudioTrackSinkInterface,
+   // Critical section protecting `sink_`.
+   Mutex lock_;
+   int num_preferred_channels_ = -1;
++  std::atomic<bool> delivers_own_audio_{false};
+ };
+ 
+ class AudioRtpSender : public DtmfProviderInterface, public RtpSenderBase {
+@@ -551,6 +559,10 @@ class AudioRtpSender : public DtmfProviderInterface, public RtpSenderBase {
+   // Used to pass the data callback from the `track_` to the other end of
+   // webrtc::AudioSource.
+   const std::unique_ptr<LocalAudioSinkAdapter> sink_adapter_;
++  // Whether `sink_adapter_` is a sink of `track_`. A track whose source
++  // delivers its own audio gets it only in SetSend(), after the send stream
++  // has left the recorded audio.
++  bool track_sink_added_ = false;
+ };
+ 
+ class VideoRtpSender : public RtpSenderBase {

@@ -3,7 +3,7 @@
 A static build of [libwebrtc](https://webrtc.googlesource.com/src) for iOS: one
 `libwebrtc.a` with the C++ API and the Objective-C SDK, plus every header needed to
 compile against it, for arm64 devices and the arm64 simulator. Built by GitHub Actions
-from a pinned upstream release branch with four small patches.
+from a pinned upstream release branch with five small patches.
 
 - Upstream: `refs/branch-heads/8127` (M158) at `fb1c41a93d92d4188f068f437d80ef2c4b50c3a9`
   ([VERSION](VERSION)).
@@ -68,9 +68,10 @@ GCC_PREPROCESSOR_DEFINITIONS = WEBRTC_POSIX WEBRTC_MAC WEBRTC_IOS NDEBUG RTC_ENA
 - Add the flags in `frameworks.txt` to `OTHER_LDFLAGS` (system frameworks such as
   AVFoundation, AudioToolbox, VideoToolbox, Metal and Network, and system libraries).
   libc++ comes with `CLANG_CXX_LIBRARY`.
-- Each build compiles and links one Objective-C++ file, which also uses the H.265 parsers
-  and SDP helpers, against the zip's `include/` and `lib/` before it is packaged. It uses
-  exactly these settings, then the same ones with all of `defines.txt` as the defines.
+- Each build compiles and links one Objective-C++ file, which also uses the H.265 parsers,
+  the SDP helpers and an audio source of patch 5, against the zip's `include/` and `lib/`
+  before it is packaged. It uses exactly these settings, then the same ones with all of
+  `defines.txt` as the defines.
 
 To keep one setting for both slices, wrap them in an XCFramework:
 
@@ -134,6 +135,18 @@ Applied in the order of [patches/series](patches/series):
    wrapped, RTP padding on the media SSRC stops received H.265 until the next key frame.
    VP8 doesn't use this buffer, and H.264 uses it only with the field trial
    `WebRTC-Video-H26xPacketBuffer`.
+5. **own-audio-source** — `AudioSourceInterface::delivers_own_audio()`, false by default:
+   a local audio track whose source returns true is sent with the audio the source
+   delivers to its sinks and nothing else, so a second local audio track next to the
+   microphone's carries only its own audio. Its send stream
+   (`AudioSendStream::Config::own_audio_only`) stays out of `AudioState`: it gets no audio
+   recorded by the audio device module, leaves the capture's sample rate and channel count
+   alone, and does not start recording. The sender adds its sink only after that, so the
+   recording and the source never feed the stream at once. A send stream takes the
+   recorded audio as upstream until such a source is first set on it: attach the track
+   before the sender starts sending. The source delivers 10 ms frames of 16-bit PCM. Wrap such a native source with
+   `-[RTCAudioSource initWithFactory:nativeAudioSource:]` (`RTCAudioSource+Private.h`).
+   Tracks of other sources are sent as before.
 
 The C++ API and the SDK's `+Private.h` headers are shipped, so no patch is needed to
 reach native objects.
@@ -155,5 +168,5 @@ level you support.
 libwebrtc is under the BSD 3-Clause license with an additional patent grant; the
 third-party libraries it links have their own licenses, all listed in each zip's
 `LICENSE.md`. Patch 1 is under the Apache License 2.0 (its `LICENSE` and `NOTICE` ship
-in `licenses/`). The build scripts, the workflow and patches 2, 3 and 4 are under the BSD
+in `licenses/`). The build scripts, the workflow and patches 2 to 5 are under the BSD
 3-Clause license in [LICENSE](LICENSE), also shipped in each zip's `licenses/`.

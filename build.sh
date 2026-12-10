@@ -593,6 +593,9 @@ phase_smoke() {
 
 #include "absl/strings/string_view.h"
 #include "api/frame_transformer_interface.h"
+#include "api/make_ref_counted.h"
+#include "api/media_stream_interface.h"
+#include "api/notifier.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtp_parameters.h"
 #include "api/video/resolution.h"
@@ -631,15 +634,26 @@ static bool UseH265() {
          webrtc::GetSupportedH265Level(webrtc::Resolution{1280, 720}, 30.0f).has_value();
 }
 
+// Patch 0005: an audio source that delivers its own audio.
+class OwnAudioSource : public webrtc::Notifier<webrtc::AudioSourceInterface> {
+ public:
+  SourceState state() const override { return kLive; }
+  bool remote() const override { return false; }
+  bool delivers_own_audio() const override { return true; }
+};
+
 int main() {
   @autoreleasepool {
+    webrtc::scoped_refptr<webrtc::AudioSourceInterface> own_audio =
+        webrtc::make_ref_counted<OwnAudioSource>();
     RTC_OBJC_TYPE(RTCPeerConnectionFactory) *factory =
         [[RTC_OBJC_TYPE(RTCPeerConnectionFactory) alloc] init];
     std::unique_ptr<webrtc::VideoEncoderFactory> encoders = webrtc::ObjCToNativeVideoEncoderFactory(
         [[RTC_OBJC_TYPE(RTCDefaultVideoEncoderFactory) alloc] init]);
     absl::string_view name = "smoke";
     const EVP_AEAD *aead = EVP_aead_aes_128_gcm();
-    return factory != nil && encoders != nullptr && !name.empty() && aead != nullptr && UseH265()
+    return factory != nil && encoders != nullptr && !name.empty() && aead != nullptr && UseH265() &&
+                   own_audio->delivers_own_audio()
                ? 0
                : 1;
   }
